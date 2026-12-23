@@ -40,15 +40,33 @@ def session_levels(symbol, now=None):
     if window is None:
         raise NoSession(f"no Asia session at {to_ct(now):%a %Y-%m-%d %H:%M} CT "
                         "(between the 05:00 and 17:00 CT session halves)")
+    if symbol == "GC=F" and now >= window[1] - pd.Timedelta(hours=2):
+        raise NoSession("Gold entry cutoff passed")
     df = load_data(symbol, "12d", "60m")
+    if symbol == "GC=F":
+        observed = df.loc[window[0]:now]
+        df = df.loc[df.index + pd.Timedelta(hours=1) <= window[0]].copy()
+        if len(df) < ATR_LEN:
+            raise NoSession("no NY-late reference with ten completed hours to calculate ATR")
     add_atr(df, ATR_LEN)
     index = df.index
     levels = ny_levels(index, df["High"].values, df["Low"].values, NY_LATE)
+    if symbol == "GC=F":
+        for k, (_, _, end, *_) in list(levels.items()):
+            if (index[end].hour != 20 or index[end].minute != 0 or end == 0
+                    or index[end-1] != index[end]-pd.Timedelta(hours=1)):
+                del levels[k]
     ref = reference_levels(levels, index, window)
     if ref is None:
         raise NoSession(f"no NY-late reference that closed before the "
                         f"{window[0]:%Y-%m-%d %H:%M} UTC session open")
-    return ref, float(df["atr"].iloc[-1]), window
+    atr = float(df["atr"].iloc[-1])
+    if symbol == "GC=F":
+        if not atr > 0 or window[0] - index[-1] > pd.Timedelta(days=4):
+            raise NoSession("Missing or stale gold volatility estimate")
+        if (observed.High >= ref[0] + BUF*atr).any() or (observed.Low <= ref[1] - BUF*atr).any():
+            raise NoSession("Gold already swept a trigger. No late order.")
+    return ref, atr, window
 
 
 def is_sunday_session(now=None):

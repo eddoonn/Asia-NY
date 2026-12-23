@@ -42,6 +42,11 @@ def bar(when, o, h, l, c):
 
 
 def frame(rows):
+    # Complete the 10-bar ATR warmup without changing the 19:00–21:00 range.
+    first = ts(rows[0][0])
+    if first.hour == 19:
+        rows = [bar(str(x)[:16], 93., 94.5, 91.5, 93.)
+                for x in pd.date_range(first-pd.Timedelta(hours=8), periods=8, freq="h")] + rows
     index = pd.DatetimeIndex([pd.Timestamp(r[0], tz="UTC") for r in rows])
     assert index.is_monotonic_increasing, "test rows must be chronological"
     df = pd.DataFrame(
@@ -256,7 +261,7 @@ def test_repeated_runs_agree_on_the_session_trade():
 def test_state_key_ignores_price_ticks():
     df = frame(midweek_rows())
     a = session_state(df, now=ts("2026-09-09 06:04"))
-    b = session_state(df, now=ts("2026-09-09 07:37"))
+    b = session_state(df, now=ts("2026-09-09 07:27"))
     assert state_key(a) == state_key(b), "identical state must not re-post"
 
 
@@ -323,7 +328,7 @@ def test_a_window_that_had_not_closed_by_the_open_is_not_used():
                 bar("2026-09-09 19:00", 92.0, 96.0, 91.0, 95.0)])
     state = session_state(df, now=ts("2026-09-08 23:30"))
     assert state["window"][0] == ts("2026-09-08 22:00")
-    assert state["levels"], "there is a NY-late window later in the frame"
+    assert not state["levels"], "future windows must not leak into the snapshot"
     assert state["ref"] is None, "it had not closed before the session opened"
     assert session_phase(state) == "no-ref"
 
@@ -535,17 +540,18 @@ def test_trigger_is_sent_once_per_trade():
         assert len(rec2.sent) == 1
 
 
-def test_trigger_does_not_clobber_the_daily_session_key():
+def test_trigger_respects_an_already_announced_daily_trade():
     df = frame(live_rows())
     state = session_state(df, now=ts("2026-09-09 01:05"))
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "state.json")
         notify_mod.remember("session", state_key(state), path)
-        with Recorder():
+        with Recorder() as recorder:
             run_trigger(state, "GC=F", "http://x", path)
+        assert not recorder.sent
         saved = notify_mod.load_state(path)
     assert saved["session"] == state_key(state)
-    assert saved[notify_mod.TRIGGER_STATE] == trigger_key(state, session_signal(state))
+    assert notify_mod.TRIGGER_STATE not in saved
 
 
 def test_no_trigger_message_while_the_session_is_only_armed():
@@ -570,17 +576,11 @@ def test_trigger_is_silent_when_nothing_is_running():
     assert trigger_payload(muted) == (None, None)
 
 
-def test_a_lagging_feed_does_not_swallow_a_trigger():
-    """The entry is a fact once it prints; only the *levels* need a live feed."""
+def test_a_lagging_feed_cannot_announce_a_stale_entry():
     df = frame(live_rows())
-    late = session_state(df, now=ts("2026-09-09 07:30"))   # 6.5h behind the tape
+    late = session_state(df, now=ts("2026-09-09 07:30"))
     assert late["stale"] is True and late["trade"] is None
-    key, embed = trigger_payload(late, "GC=F")
-    assert key is not None and embed is not None
-    # the level is derived from the trade, not looked up in the session
-    # reference, so a lagging feed cannot cost the message its level line
-    assert embed["description"].startswith("NY low swept · 89.00"), embed["description"]
-    assert "behind" in embed["footer"]["text"]
+    assert trigger_payload(late, "GC=F") == (None, None)
 
 
 def test_a_finished_trade_says_it_has_finished():
@@ -594,22 +594,15 @@ def test_a_finished_trade_says_it_has_finished():
     assert embed["color"] in (notify_mod.GREEN, notify_mod.RED), embed["color"]
 
 
-def test_a_second_entry_in_the_same_session_is_its_own_trigger():
-    """Same bar, wider history, larger ATR - a different order, so a new key.
-
-    This is the log's 08-28 case in miniature: the trigger is `level - 1xATR10`,
-    so an ATR that has moved puts the entry somewhere else on the same bar, and a
-    second run arms a second order.  The key has to separate them rather than
-    swallow the second as a duplicate.
-    """
+def test_later_atr_changes_never_create_a_second_trigger():
+    """A revised session bar cannot change the fixed ladder or trigger ID."""
     def level_of(trade):
         """The reference a trade was armed from: `entry` is the trigger price."""
         return (trade["entry"] + (trade["entry"] - trade["sl"]) if trade["side"] == "long"
                 else trade["entry"] - (trade["sl"] - trade["entry"]))
 
     first = session_state(frame(live_rows()), now=ts("2026-09-09 01:05"))
-    # one earlier bar is given a wider range: same levels, larger ATR10, so the
-    # trigger `level - 1xATR10` sits somewhere else on the very same bar
+    # The first hour after arming gets a wider range.
     wider = [r if r[0] != "2026-09-08 22:00"
              else bar(r[0], r[1], 95.5, r[3], r[4]) for r in live_rows()]
     second = session_state(frame(wider), now=ts("2026-09-09 01:05"))
@@ -618,8 +611,8 @@ def test_a_second_entry_in_the_same_session_is_its_own_trigger():
     assert a["side"] == b["side"] == "long"
     assert a["entry_time"] == b["entry_time"], "same bar"
     assert round(level_of(a), 2) == round(level_of(b), 2) == 89.0, (level_of(a), level_of(b))
-    assert abs(a["entry"] - b["entry"]) > 0.01, (a["entry"], b["entry"])
-    assert trigger_key(first, a) != trigger_key(second, b)
+    assert a["entry"] == b["entry"]
+    assert trigger_key(first, a) == trigger_key(second, b)
 
 
 def test_the_channel_test_is_the_live_message_plus_a_marker():

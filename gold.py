@@ -13,7 +13,7 @@ COST = .30
 RR = .75
 
 
-def hourly_inputs(bars):
+def hourly_inputs(bars, *, native=False):
     """Compute true ranges from consecutive traded hours. Index ATR by availability."""
     i = bars.index
     if (not isinstance(i, pd.DatetimeIndex) or str(i.tz) != "UTC" or
@@ -24,8 +24,8 @@ def hourly_inputs(bars):
             (lo <= 0).any() or (lo > np.minimum(op, cl)).any() or
             (hi < np.maximum(op, cl)).any()):
         raise ValueError("Invalid OHLC")
-    hourly = bars.resample("1h").agg({"Open": "first", "High": "max",
-                                      "Low": "min", "Close": "last"}).dropna()
+    hourly = bars if native else bars.resample("1h").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
     known = pd.Series(atr_values(hourly, 10), index=hourly.index + HOUR)
     known.iloc[:9] = np.nan
     return hourly, known
@@ -162,15 +162,18 @@ def gold_sessions(bars, minutes, *, since=None, until=None, exclusions=None,
     if minutes not in (1, 5, 60):
         raise ValueError("Expected 1m, 5m or 60m")
     i = bars.index
-    if not i.equals(i.floor(f"{minutes}min")):
+    # A few Yahoo holiday daytime hours begin at :30. Retain their actual close
+    # time for ATR and never include partial hours in the reference.
+    if minutes != 60 and not i.equals(i.floor(f"{minutes}min")):
         raise ValueError("Bar not aligned to interval")
-    hours, known = hourly_inputs(bars)
+    hours, known = hourly_inputs(bars, native=minutes == 60)
     counts = bars.Close.resample("1h").size()
     if hourly is not None:
-        hours, known = hourly_inputs(hourly)
+        hours, known = hourly_inputs(hourly, native=True)
         counts = hourly.Close.resample("1h").size() * (60 // minutes)
     # Require both hours of the reference on one date. Never combine two days.
-    ref = hours.loc[(hours.index.hour == 19) | (hours.index.hour == 20)]
+    ref = hours.loc[((hours.index.hour == 19) | (hours.index.hour == 20)) &
+                    (hours.index.minute == 0)]
     ref = ref.loc[counts.reindex(ref.index).values >= max(1, 30 // minutes)]
     ref = ref.groupby(ref.index.normalize()).agg({"High": "max", "Low": "min", "Open": "size"})
     ref = ref.loc[ref.Open == 2]

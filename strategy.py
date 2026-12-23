@@ -106,8 +106,14 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
                 continue
 
         entry = None
+        if entry_mode == "stop":
+            deadline = index[first_pos].normalize() + pd.Timedelta(hours=exit_hour)
+            if index[first_pos].hour >= 12 and deadline <= index[first_pos]:
+                deadline += pd.Timedelta(days=1)
         for pos in seg:
-            a = atr[pos]
+            if entry_mode == "stop" and (pos == 0 or index[pos] >= deadline):
+                continue
+            a = atr[pos-1] if entry_mode == "stop" else atr[pos]
             if not np.isfinite(a) or a <= 0:
                 continue
             if dynamic_ref:
@@ -139,6 +145,8 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
                 else:
                     long_trig = False
             if short_trig and long_trig:
+                if entry_mode == "stop":
+                    break
                 continue
             if not (short_trig or long_trig):
                 continue
@@ -157,6 +165,8 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
                 continue
             entry_px = level if entry_mode == "stop" else o[epos]
             direction = 1 if side == "long" else -1
+            if entry_mode == "stop" and direction * (entry_px - o[pos]) > 0:
+                break  # already through the level
             if sl_mode == "wick":
                 wick = l[pos] if side == "long" else h[pos]
                 sl = wick - direction * wick_buffer * a
@@ -183,6 +193,11 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
         mae = mfe = 0.0
         for pos in range(epos, n):
             first_bar = (pos == epos)
+            if entry_mode == "stop" and index[pos] >= deadline:
+                if index[pos] == deadline:
+                    exit_px, exit_pos, reason = float(o[pos]), pos, "time"
+                    result_r = (direction*(exit_px-entry_px)-cost)/risk
+                break
             if side == "short":
                 mae = max(mae, h[pos] - entry_px)
                 mfe = max(mfe, entry_px - l[pos])
@@ -193,6 +208,15 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
                 mfe = max(mfe, h[pos] - entry_px)
                 hit_sl = l[pos] <= sl
                 hit_tp = h[pos] >= tp and not (first_bar and not entry_bar_tp)
+            if entry_mode == "stop":
+                if first_bar and o[pos] != entry_px and direction*(c[pos]-tp) < 0:
+                    hit_tp = False
+                if not first_bar and direction*(o[pos]-tp) >= 0:
+                    hit_sl = False
+                if not first_bar and direction*(o[pos]-sl) < 0:
+                    exit_px, exit_pos, reason = float(o[pos]), pos, "sl"
+                    result_r = (direction*(exit_px-entry_px)-cost)/risk
+                    break
             if hit_sl:
                 gross = -risk
                 result_r, exit_px, exit_pos, reason = (gross - cost) / risk, sl, pos, "sl"
@@ -205,6 +229,8 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
                 gross = (entry_px - c[pos]) if side == "short" else (c[pos] - entry_px)
                 result_r, exit_px, exit_pos, reason = (gross - cost) / risk, float(c[pos]), pos, "time"
                 break
+        if result_r is None and entry_mode == "stop":
+            continue  # no simulated close without exit evidence
         if result_r is None:
             pos = n - 1
             gross = (entry_px - c[pos]) if side == "short" else (c[pos] - entry_px)

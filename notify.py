@@ -1,50 +1,8 @@
-"""Asia Grab - daily Discord signal for GC=F (gold).
+"""Asia Grab gold simulation. Use completed bars and keep one local record per session.
 
-Session model - the Globex trading day, not a fixed UTC hour
------------------------------------------------------------
-Gold trades Sunday 17:00 CT through Friday 16:00 CT, so the exchange reopens at
-17:00 CT every day and the Asia Grab session is the first half of that day: open
-with the market, run twelve hours, flat well before the daytime half.  The
-window therefore follows DST on its own - 22:00-10:00 UTC in summer, 23:00-11:00
-UTC in winter - which is why a hard-coded 22:00 UTC start armed an hour before
-the market was open for six months of the year.  See `market_calendar`.
-
-Only one clock is consulted: `now`.  The session a message is about is the one
-the calendar says contains `now`, never the session of the last available bar,
-so a lagging feed cannot make an old session look current.
-
-The reference level is the NY-late (19:00-21:00 UTC) high/low that the strategy
-itself would arm from: the most recent window that closed before the session's
-first bar, searching back up to seven sessions.  That mirrors
-`strategy.find_trades` exactly (`lv[2] < first_pos`), so a Sunday-opening
-session legitimately arms from Friday, and the alert and the strategy can never
-disagree about the triggers.
-
-Market closures come from `market_calendar`, not from the feed.  A quiet feed
-on a Saturday is the Globex weekly close, not a broken connection, and the two
-are reported differently.
-
-The trigger alert
------------------
-The daily runs say what is *armed*; nothing said what *fired*.  `--trigger` posts
-a second message the moment the session's sweep appears on the tape - side,
-entry, stop, target, the level it swept and how long is left before the flatten -
-and stays silent whenever no new trade has appeared, so it can run on the hourly
-monitor schedule.  It is keyed on `(session, side, entry bar, entry price)`, so a
-second entry in the same session (a re-run with a moved ATR) posts in its own
-right instead of being swallowed as a duplicate.
-
-Unlike the armed message, the trigger does not wait for a current feed: once the
-sweep has printed, the entry is a fact about the tape and stays true however the
-feed behaves afterwards.  The message notes the lag when there is one.
-
-Because it only speaks when something has filled, the alert can go days without
-being seen - and it cannot be checked on demand, since a sweep cannot be asked
-for.  `--trigger --test` posts the same message built from the most recent entry
-the re-derivation found, marked `(TEST)`, so the layout can be verified against
-the live channel at any hour.  It reads nothing from the state file and writes
-nothing to it, so a test can never consume the real trigger's once-per-trade
-slot.
+The CLI consumes five-minute market data. ARMED prices are locked at the
+Globex open by default. Rolling mode updates at completed hourly boundaries
+until a fill. Results are simulated and independent of broker positions.
 """
 import argparse
 import json
@@ -59,7 +17,8 @@ from market_calendar import (SESSION_HOURS, SESSION_OPEN_HOUR,
                              closure as market_closure, next_session_open,
                              session_exit_hour, session_window, session_windows)
 import discord_style as style
-from strategy import add_atr, day_ids, find_trades, ny_levels
+from strategy import day_ids, ny_levels
+from gold import gold_sessions, hourly_inputs, HOUR, MINUTE, COST, RR
 
 # The session window itself (22:00-10:00 UTC in summer, 23:00-11:00 in winter)
 # comes from `market_calendar`; only the NY-late reference window and the
@@ -68,13 +27,11 @@ NY_LATE = (19, 21)
 BUF = 1.0
 ATR_MULT = 1.0
 ATR_LEN = 10
-RR = 0.75
 # The flatten is the session-relative 03:00 CT by default - 08:00 UTC on CDT,
 # 09:00 on CST - so the flat stays two hours before the close all year.  This is
 # the fixed-UTC alternative, kept for A/B runs and for reproducing the historic
 # alerts; `end_session.py` reads the same calendar rule.
 EXIT_HOUR = 8
-COST = 0.3
 
 # How many sessions back `strategy.find_trades` will look for a NY-late window.
 REF_LOOKBACK = 7
@@ -220,45 +177,113 @@ def data_lag_hours(index, now):
     return float((now - index[-1]) / pd.Timedelta(hours=1))
 
 
-def session_state(df, now=None, max_lag_hours=MAX_BAR_LAG_HOURS, exit_hour=None):
-    """Resolve the session that `now` belongs to.
-
-    `window` is decided by the calendar alone - never by the last data bar - and
-    `ref`/`trade` are only populated when that session is running and the feed is
-    current, so a stale level set can never be re-broadcast.
-
-    `exit_hour` defaults to the session-relative flatten, so the re-derivation
-    and the live system agree in winter as well as summer.
+def gold_history(df, minutes, now, mode, exit_hour=None, saved=None, *, completed=False):
+    """Build only from the tape available at the snapshot. Hourly inputs are
+    legacy snapshots. Sub-hour feeds must complete a bar before it can fill.
     """
-    now = now if now is not None else pd.Timestamp.now(tz="UTC")
-    exit_hour = session_exit_hour(now) if exit_hour is None else exit_hour
-    index = df.index
-    atr = df["atr"].values
-    mask, aid = session_ids(index)
-    levels = ny_levels(index, df["High"].values, df["Low"].values, NY_LATE)
-    trades = find_trades(df, mask, aid, levels, RR, ATR_MULT, BUF, "stop", "rr",
-                         exit_hour, atr=atr, cost=COST)
+    tape = df.loc[df.index + minutes * MINUTE <= now] if minutes < 60 else df.loc[:now]
+    if tape.empty:
+        return tape, pd.Series(dtype=float), {}, [], {}
+    hours, known = hourly_inputs(tape, native=minutes == 60)
+    complete = hours[hours.index + HOUR <= now]
+    # Only complete two-hour reference windows count.
+    refs = complete[complete.index.minute == 0]
+    refs = refs[refs.index.hour.isin([19, 20])]
+    if minutes < 60:
+        counts = tape.Close.resample("1h").size()
+        refs = refs[counts.reindex(refs.index).values >= 30 // minutes]
+    refs = refs[refs.groupby(refs.index.normalize()).Close.transform("size") == 2]
+    levels = ny_levels(refs.index, refs.High.values, refs.Low.values, NY_LATE)
+    for k, v in list(levels.items()):
+        levels[k] = (*v[:2], int(tape.index.searchsorted(refs.index[v[2]])), *v[3:])
+    trades, skipped = [], {}
+    for session in gold_sessions(tape, minutes, live=not completed, exit_hour=exit_hour,
+                                 exclusions=skipped):
+        audit = {}
+        held = None
+        if saved and saved.get("start") == session.start.isoformat() and mode == saved.get("mode"):
+            session.high, session.low = saved["high"], saved["low"]
+            if mode == "fixed":
+                session.risks[:] = saved["atr"]
+            else:
+                for hour, value in saved.get("levels", {}).items():
+                    stamp = pd.Timestamp(hour)
+                    mask = (session.times >= stamp) & (session.times < stamp + HOUR)
+                    session.risks[mask] = value
+            held = saved.get("trade")
+            if held:
+                held = dict(held)
+                for k in ("entry_time", "trigger_time", "exit_time"):
+                    if held[k] is not None:
+                        held[k] = pd.Timestamp(held[k])
+                if held["reason"] != "eod":
+                    trades.append(held)
+                    continue
+            if saved.get("skip"):
+                skipped[session.start] = saved["skip"]
+                continue
+        trade = session.replay(mode=mode, audit=audit, held=held)
+        if trade is not None:
+            trades.append(trade)
+        if audit:
+            skipped[session.start] = audit["skip"]
+    return tape, known, levels, trades, skipped
 
-    lag = data_lag_hours(index, now)
+
+def session_state(df, now=None, max_lag_hours=MAX_BAR_LAG_HOURS, exit_hour=None,
+                  *, minutes=60, mode="fixed", previous=None, symbol="GC=F"):
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now).tz_convert("UTC")
     window = session_window(now)
-    state = {
-        "now": now,
-        "window": window,
-        "market": market_closure(now),
-        "ref": None,
-        "trade": None,
-        "lag_hours": lag,
-        "stale": lag > max_lag_hours,
-        "exit_hour": exit_hour,
-        "trades": trades,
-        "levels": levels,
-    }
+    saved = (previous or {}).get("gold", {})
+    if (not window or saved.get("start") != window[0].isoformat()
+            or saved.get("mode") != mode or saved.get("symbol") != symbol):
+        saved = {}
+    tape, known, levels, trades, skipped = gold_history(df, minutes, now, mode, exit_hour, saved)
+    exit_hour = session_exit_hour(now) if exit_hour is None else exit_hour
+    lag = data_lag_hours(tape.index, now) if not tape.empty else float("inf")
+    gap = False
+    if minutes < 60 and window:
+        points = tape.loc[window[0]:window[1]-2*HOUR].index
+        gap = ((len(points) > 0 and points[0] > window[0] + 15*MINUTE)
+               or (len(points) > 1 and (points[1:] - points[:-1]).max() > 15*MINUTE))
+    state = dict(now=now, window=window, market=market_closure(now), ref=None,
+                 trade=None, lag_hours=lag, stale=gap or lag > max_lag_hours,
+                 gap=gap, exit_hour=exit_hour,
+                 trades=trades, levels=levels, mode=mode, symbol=symbol, armed_atr=None,
+                 last=tape.iloc[-1].Close if not tape.empty else None,
+                 last_bar=tape.index[-1] if not tape.empty else now, saved=saved)
     if window is not None and not market_blocks(state) and not state["stale"]:
         start, end = window
-        state["ref"] = reference_levels(levels, index, window)
-        found = [t for t in trades if start <= t["entry_time"] < end]
-        state["trade"] = found[-1] if found else None
+        state["flat"] = end.normalize() + exit_hour*HOUR
+        ref = reference_levels(levels, tape.index, window)
+        stamp = start if mode == "fixed" else now.floor("h")
+        history = known.loc[:stamp].dropna()
+        if ref and not history.empty and stamp - history.index[-1] <= pd.Timedelta(days=4):
+            state["ref"] = (saved["high"], saved["low"]) if saved else ref
+            state["armed_atr"] = float(history.iloc[-1])
+            if saved:
+                state["armed_atr"] = (saved["atr"] if mode == "fixed" else
+                                      saved.get("levels", {}).get(stamp.isoformat(), state["armed_atr"]))
+        state["trade"] = session_signal(state)
+        if skipped.get(start) in ("opened through trigger", "both directions"):
+            state["skip"] = skipped[start]
     return state
+
+
+def save_snapshot(state, path):
+    """Persist prices independently of webhook delivery or duplicate suppression."""
+    if not state.get("ref") or not state.get("armed_atr"):
+        return
+    levels = dict(state["saved"].get("levels", {}))
+    levels[state["now"].floor("h").isoformat()] = state["armed_atr"]
+    trade = state["trade"]
+    if trade:
+        trade = {k: (v.isoformat() if isinstance(v, pd.Timestamp) else v)
+                 for k, v in trade.items()}
+    saved = dict(start=state["window"][0].isoformat(), mode=state["mode"],
+                 symbol=state["symbol"], high=state["ref"][0], low=state["ref"][1],
+                 atr=state["armed_atr"], trade=trade, skip=state.get("skip"), levels=levels)
+    remember("gold", saved, path)
 
 
 def market_blocks(state):
@@ -291,29 +316,32 @@ def session_phase(state):
         return "no-ref"
     trade = state["trade"]
     if trade is None:
+        if state.get("skip") or ("flat" in state and state["now"] >= state["flat"]):
+            return "flat"
         return "armed"
-    return "closed" if trade["exit_time"] <= state["now"] else "open"
+    if trade_is_live(trade) and "flat" in state and state["now"] >= state["flat"]:
+        return "pending"
+    return "open" if trade_is_live(trade) else "closed"
 
 
 def state_key(state):
     """Identity of what this message is about - stable across price ticks."""
-    parts = [session_phase(state)]
+    parts = [session_phase(state), state.get("symbol", "GC=F"), state.get("mode", "fixed")]
+    if parts[0] == "armed" and state.get("mode") == "rolling":
+        parts.append(state["now"].floor("h").isoformat())
     if market_blocks(state):
         parts.append(f"reopens={state['market'].until.isoformat()}")
     if state["window"] is not None:
         parts.append(f"session={state['window'][0].isoformat()}")
-    if state["ref"] is not None:
+    if state["ref"] is not None and parts[0] == "armed":
         parts.append(f"ref={state['ref'][0]:.2f}/{state['ref'][1]:.2f}")
-    trade = state["trade"]
-    if trade is not None:
-        parts.append(f"trade={trade['side']}@{trade['entry_time'].isoformat()}")
     return "|".join(parts)
 
 
 def build_embed(df, state, symbol):
     """The daily message: the session as the clock finds it."""
-    last_px = float(df["Close"].iloc[-1])
-    last_bar = df.index[-1]
+    last_px = state.get("last", df["Close"].iloc[-1])
+    last_bar = state.get("last_bar", df.index[-1])
     phase = session_phase(state)
     note = market_note(state)
 
@@ -327,6 +355,9 @@ def build_embed(df, state, symbol):
         }
 
     if phase == "stale":
+        if state.get("gap"):
+            return {"title": style.title(traded_as(symbol), "FEED STALE"), "color": GRAY,
+                    "description": "Missing session prices prevent a reliable replay."}
         return {
             "title": style.title(traded_as(symbol), "FEED STALE"),
             "color": GRAY,
@@ -350,6 +381,14 @@ def build_embed(df, state, symbol):
 
     start, end = state["window"]
 
+    if phase == "pending":
+        return {"title": style.title(traded_as(symbol), "PENDING"), "color": GRAY,
+                "description": "Awaiting a confirmed cutoff price."}
+
+    if phase == "flat":
+        return {"title": style.title(traded_as(symbol), "FLAT"), "color": GRAY,
+                "description": state.get("skip") or "Entry window finished."}
+
     if phase == "no-ref":
         return {
             "title": style.title(traded_as(symbol), "NOT ARMED"),
@@ -365,12 +404,12 @@ def build_embed(df, state, symbol):
         return trade_embed(state, trade, symbol, last_px=last_px)
 
     ref = state["ref"]
-    atr_now = float(df["atr"].iloc[-1])
+    atr_now = state["armed_atr"]
     return {
         "title": style.title(traded_as(symbol), "ARMED"),
         "color": GRAY,
-        "description": ("One trade this session: the first sweep of the "
-                        "NY-late range fills it."),
+        "description": ("Simulated levels fixed at the session open." if state["mode"] == "fixed"
+                        else "Simulated levels update hourly until entry."),
         "fields": [
             {"name": "SHORT if above",
              "value": f"{ref[0] + BUF * atr_now:.2f}", "inline": True},
@@ -389,13 +428,7 @@ def build_embed(df, state, symbol):
 
 
 def session_signal(state):
-    """The session's trade from the re-derivation, staleness and phase aside.
-
-    `state["trade"]` is deliberately withheld while the feed lags so a stale
-    level set can never be re-broadcast.  A trigger is not a level set: once the
-    sweep has printed, the entry is on the tape and stays true however the feed
-    behaves afterwards.  So the trigger path reads `state["trades"]` directly.
-    """
+    """Match a reconstructed or persisted trade by session open."""
     window = state["window"]
     if window is None:
         return None
@@ -405,23 +438,12 @@ def session_signal(state):
 
 
 def trigger_key(state, trade):
-    """Identity of a trigger: the session, the side and the entry bar/price.
-
-    Stable across price ticks and across the fill/no-fill distinction, but a
-    different entry - a second run, or the other side - is a different key, so
-    it posts in its own right.
-    """
-    return (f"{state['window'][0].isoformat()}|{trade['side']}"
-            f"|{trade['entry_time'].isoformat()}|{trade['entry']:.2f}")
+    """Both alert paths share one key per session and lifecycle phase."""
+    return state_key(dict(state, trade=trade))
 
 
 def trade_is_live(trade):
-    """True when the re-derivation ran out of bars without resolving the exit.
-
-    `find_trades` always fills an exit in: `sl`, `tp`, the `time` flatten, or
-    `eod` at the last available bar.  Only `eod` means it never got there, which
-    is the signature of a position that is still on.
-    """
+    """An unresolved simulation carries no realized return."""
     return trade["reason"] == "eod"
 
 
@@ -462,6 +484,8 @@ def trade_embed(state, trade, symbol, last_px=None, alert=False, test=False):
     if window is not None:
         foot.append(f"session {window[0]:%Y-%m-%d}")
     foot.append(style.stamp(trade["entry_time"]))
+    if not live and not state.get("saved", {}).get("trade"):
+        foot.append("replay · first seen after exit")
     if last_px is not None:
         foot.append(f"last {last_px:.2f}")
     if state["stale"] and not test:
@@ -511,10 +535,10 @@ def trigger_payload(state, symbol="GC=F", last_px=None):
     Called from the hourly monitor runs, so it must stay quiet whenever nothing
     new has happened: no session, no trade this session, or a shut book.
     """
-    if state["window"] is None or market_blocks(state):
+    if state["window"] is None or market_blocks(state) or state["stale"]:
         return None, None
     trade = session_signal(state)
-    if trade is None:
+    if trade is None or (trade_is_live(trade) and state["now"] >= state["flat"]):
         return None, None
     return (trigger_key(state, trade),
             entry_embed(state, trade, symbol, last_px=last_px))
@@ -553,7 +577,7 @@ def run_trigger(state, symbol, webhook, state_path=STATE_PATH, force=False,
     if key is None:
         return None, None, False
     previous = load_state(state_path)
-    if not force and previous.get(TRIGGER_STATE) == key:
+    if not force and key in (previous.get(TRIGGER_STATE), previous.get("session")):
         return key, None, False
     if dry_run:
         return key, embed, False
@@ -579,8 +603,10 @@ def save_state(payload, path=STATE_PATH):
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w") as f:
+    temporary = f"{path}.{os.getpid()}.tmp"
+    with open(temporary, "w") as f:
         json.dump(payload, f, indent=2)
+    os.replace(temporary, path)
 
 
 def remember(name, value, path=STATE_PATH, **extra):
@@ -595,6 +621,7 @@ def remember(name, value, path=STATE_PATH, **extra):
 def main():
     p = argparse.ArgumentParser(description="Send daily Asia-grab signal to Discord")
     p.add_argument("--symbol", default="GC=F")
+    p.add_argument("--mode", choices=["fixed", "rolling"], default="fixed")
     p.add_argument("--test", action="store_true",
                    help=("with --trigger: post a sample entry alert built from "
                          "the most recent real entry, labelled as a test and "
@@ -605,7 +632,7 @@ def main():
     p.add_argument("--no-state", action="store_true",
                    help="ignore the state file and always post")
     p.add_argument("--state-path", default=STATE_PATH)
-    p.add_argument("--max-lag-hours", type=float, default=MAX_BAR_LAG_HOURS)
+    p.add_argument("--max-lag-hours", type=float, default=0.5)
     p.add_argument("--exit-hour", type=int, default=None,
                    help=("UTC hour the strategy flattens at (default: the "
                          "session-relative 03:00 CT, i.e. 08:00 UTC on CDT "
@@ -634,20 +661,26 @@ def main():
         print(f"Test sent, HTTP {status}")
         return
 
+    if args.exit_hour is not None and not 0 <= args.exit_hour < 12:
+        p.error("Gold exit hour must be a UTC morning hour")
+
     if args.digest:
         from weekly_digest import run_digest
         return run_digest(args, webhook)
 
-    df = load_data(args.symbol, "12d", "60m")
-    add_atr(df, ATR_LEN)
-    state = session_state(df, max_lag_hours=args.max_lag_hours,
+    df = load_data(args.symbol, "12d", "5m")
+    previous = {} if args.no_state or args.test else load_state(args.state_path)
+    state = session_state(df, max_lag_hours=args.max_lag_hours, minutes=5,
+                          mode=args.mode, previous=previous, symbol=args.symbol,
                           exit_hour=args.exit_hour)
+    if not (args.test or args.dry_run or args.no_state):
+        save_snapshot(state, args.state_path)
 
     if args.trigger and args.test:
         # The channel test: post the entry alert now, whatever the clock says.
         # Nothing is written, so it cannot consume the real trigger's slot.
         key, embed = sample_trigger_payload(
-            state, args.symbol, last_px=float(df["Close"].iloc[-1]))
+            state, args.symbol, last_px=state["last"])
         if key is None:
             print("Trigger test: no entry in the loaded window to sample "
                   "- nothing sent")
@@ -663,7 +696,7 @@ def main():
     if args.trigger:
         key, embed, _sent = run_trigger(
             state, args.symbol, webhook, args.state_path, force=args.force,
-            dry_run=args.dry_run, last_px=float(df["Close"].iloc[-1]))
+            dry_run=args.dry_run, last_px=state["last"])
         if key is None:
             # Say which of the quiet cases it is: this line is the hourly cron's
             # only output, and "no sweep yet" is success, not silence.
@@ -689,8 +722,7 @@ def main():
 
     key = state_key(state)
 
-    previous = {} if args.no_state else load_state(args.state_path)
-    if not args.force and previous.get("session") == key:
+    if not args.force and key in (previous.get("session"), previous.get(TRIGGER_STATE)):
         print(f"No change since last post ({key}) - skipping")
         return
 

@@ -59,3 +59,10 @@ def test_skips_incomplete_reference_and_missing_hour():
         gap = a.index.floor("h") == start + pd.Timedelta(hours=hour)
         assert not list(gold_sessions(a.loc[~gap], minutes=5))
 
+
+def test_half_hour_holiday_daytime_bar_never_appears_early():
+    idx = pd.date_range(T - pd.Timedelta(hours=12), periods=24, freq="h").tolist()
+    idx[3] += pd.Timedelta(minutes=30)
+    a = pd.DataFrame([(95., 97., 93., 96.)]*24, index=idx, columns=C)
+    assert len(list(gold_sessions(a, minutes=60))) == 1
+

@@ -43,6 +43,9 @@ def week_rows():
              bar("2026-03-29 23:00", 92.0, 92.3, 91.3, 92.0),
              bar("2026-03-30 00:00", 92.0, 92.2, 91.4, 92.0),
              bar("2026-03-30 14:00", 92.0, 92.1, 91.5, 92.0)]
+    # Ten completed hours are required before the Monday session can arm.
+    rows += [bar(f"2026-03-30 {hour}:00", 92., 93., 91., 92.)
+             for hour in range(15, 19)]
     # Tue 03-31 - armed from Monday's NY-late, but nothing reached the triggers.
     rows += [bar("2026-03-30 19:00", 94.0, 95.0, 89.0, 94.0),
              bar("2026-03-30 20:00", 93.5, 94.0, 90.0, 93.0),

@@ -33,6 +33,11 @@ def frame(rows):
 def patched(df):
     """Patch place_orders.load_data to serve `df` and return the original."""
     original = place_orders.load_data
+    if df.index[0].hour == 19:
+        history = pd.DataFrame([[93., 94., 92., 93.]]*8,
+                               columns=["Open", "High", "Low", "Close"],
+                               index=pd.date_range(end=df.index[0], periods=9, freq="h")[:-1])
+        df = pd.concat([history, df])
     place_orders.load_data = lambda *a, **k: df.copy()
     return original
 

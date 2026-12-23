@@ -30,15 +30,14 @@ import pandas as pd
 
 import discord_style as style
 from backtest import load_data
-from market_calendar import (SESSION_HOURS, SESSION_OPEN_HOUR, session_exit_hour,
+from market_calendar import (SESSION_HOURS, SESSION_OPEN_HOUR,
                              to_ct, week_sessions)
 from market_calendar import closure as market_closure
 from market_calendar import closures_between
-from notify import (ATR_LEN, ATR_MULT, BUF, COST, GRAY, GREEN, NY_LATE, RED, RR,
+from notify import (GRAY, GREEN, RED, RR, gold_history,
                     STATE_PATH, load_state, load_webhook, reference_levels,
-                    remember, send, session_ids, traded_as)
+                    remember, send, traded_as)
 from discord_style import reason_words
-from strategy import add_atr, find_trades, ny_levels
 
 SAMPLE = pd.Timedelta(minutes=30)
 CLOSED_SHARE = 0.99
@@ -103,29 +102,32 @@ def session_report(window, index, levels, trades):
             "trade_date": to_ct(end).date()}
 
 
-def session_reports(df, now=None, exit_hour=None):
+def session_reports(df, now=None, exit_hour=None, *, minutes=60, mode="fixed"):
     """(week_start, week_end, reports) for the most recently completed week.
 
     `exit_hour` defaults to the session-relative flatten (03:00 CT), which is the
     hour the strategy and `end_session.py` both use.
     """
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
-    if exit_hour is None:
-        exit_hour = session_exit_hour(now)
     windows, week_end = week_sessions(now)
-    index = df.index
-    mask, aid = session_ids(index)
-    levels = ny_levels(index, df["High"].values, df["Low"].values, NY_LATE)
-    trades = find_trades(df, mask, aid, levels, RR, ATR_MULT, BUF, "stop", "rr",
-                         exit_hour, atr=df["atr"].values, cost=COST)
+    tape, _, levels, trades, skipped = gold_history(
+        df, minutes, now, mode, exit_hour, completed=minutes < 60)
+    index = tape.index
+    trades = [t for t in trades if t["reason"] != "eod"]
     reports = [session_report(window, index, levels, trades) for window in windows]
+    for report in reports:
+        reason = skipped.get(report["start"])
+        if report["status"] == "no-sweep" and reason:
+            report["status"] = ("skipped" if reason in ("opened through trigger", "both directions")
+                                else "no-data")
+            report["reason"] = reason
     return windows[0][0], week_end, reports
 
 
 def summarise(reports):
     counts = Counter(r["status"] for r in reports)
     traded = [r for r in reports if r["status"] == "trade"]
-    net = sum(r["trade"]["r"] for r in traded)
+    net = round(sum(r["trade"]["r"] for r in traded), 10)
     return counts, traded, net
 
 
@@ -144,6 +146,8 @@ def _describe_session(report):
             entry = f"{trade['entry_time']:%m-%d %H:%M}"
         return (f"`{when}` {trade['side'].upper()} {entry} · "
                 f"{trade['r']:+.2f}R ({reason_words(trade['reason'])})")
+    if status == "skipped":
+        return f"`{when}` skipped · {report['reason']}"
     if status == "no-sweep":
         ref = report["ref"]
         return f"`{when}` no sweep · range {ref[0]:.2f} / {ref[1]:.2f}"
@@ -166,7 +170,7 @@ def build_digest_embed(week_start, week_end, reports, symbol, now=None):
     if counts["trade"]:
         headline.append(f"{counts['trade']} traded")
         headline.append(f"net {net:+.2f}R")
-    for key, label in (("no-sweep", "no sweep"), ("no-levels", "not armed"),
+    for key, label in (("no-sweep", "no sweep"), ("skipped", "skipped"), ("no-levels", "not armed"),
                        ("closed", "closed"), ("no-data", "no data")):
         if counts[key]:
             headline.append(f"{counts[key]} {label}")
@@ -201,14 +205,14 @@ def build_digest_embed(week_start, week_end, reports, symbol, now=None):
 def run_digest(args, webhook):
     now = (pd.Timestamp(args.as_of, tz="UTC") if args.as_of
            else pd.Timestamp.now(tz="UTC"))
-    df = load_data(args.symbol, "12d", "60m")
-    add_atr(df, ATR_LEN)
+    df = load_data(args.symbol, "12d", "5m")
     week_start, week_end, reports = session_reports(
-        df, now=now, exit_hour=getattr(args, "exit_hour", None))
+        df, now=now, exit_hour=getattr(args, "exit_hour", None),
+        mode=getattr(args, "mode", "fixed"), minutes=5)
     embed, info = build_digest_embed(week_start, week_end, reports,
                                      args.symbol, now=now)
 
-    key = f"digest|{week_end.isoformat()}"
+    key = f"digest|{args.symbol}|{getattr(args, 'mode', 'fixed')}|{week_end.isoformat()}"
     if getattr(args, "dry_run", False):
         safe_print(f"DRY RUN — week ending {week_end:%Y-%m-%d}, key {key}")
         safe_print(f"  {embed['title']}")
