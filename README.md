@@ -1,13 +1,52 @@
-# Sweep Reclaim — Asia/London Session Liquidity Strategies
+# Asia-NY · Tokyo and London sweep reclaims
 
-Two validated main strategies, forward-tested on eToro demo:
+The scheduled GitHub Actions job monitors hourly FX bars, submits eToro demo orders on a failed breakout and posts submissions and session results to Discord. The older gold signal is available manually and is labelled as a simulation.
 
-1. **Tokyo Reclaim** — Tokyo session sweeps the prior NY-late (19:00–21:00 UTC) extreme and *fails to hold it* (hourly close back inside) → enter with the market; SL beyond the sweep wick + 0.5×ATR; TP at the opposite NY level. Pairs: USD/EUR/GBP/AUD-JPY. 2026 verified: 74 trades, 74.3% WR, +45.7R, t=+4.84; replicated out-of-sample on 3 untouched crosses.
-2. **London Reclaim** — London session (07:00–13:00 UTC) sweeps the current Asia range (built dynamically, no look-ahead) and reclaims it → same mechanics. Pairs: EURUSD, GBPUSD, USDJPY. 2026 verified: 133 trades, 45.1% WR, +157.1R, t=+4.27; 3/3 FX pairs positive in walk-forward train+test. (London-GOLD excluded: failed walk-forward, t=0.93.)
+| Profile | Instruments | Reference | Sweep depth | Stop beyond wick | Scheduled exit |
+|---|---|---|---|---|---|
+| Tokyo | USDJPY, EURJPY, GBPJPY, AUDJPY | Previous 19–21 UTC range | 1 ATR | 0.5 ATR | 03:00 Chicago |
+| London | EURUSD, GBPUSD, USDJPY | Asia range through the previous bar | 0.5 ATR | 0.25 ATR | 12:00 Chicago |
 
-Combined 2026 verified: 207 trades, +202.7R, t=+5.32, maxDD 9.87R, 7/8 months positive. Every trade independently re-derived from raw OHLC (207/207 match). Full adversarial audit passed: 3× costs, SL slippage, parameter neighborhood, bootstrap P(loss)=0%, entry-gap, sub-period, leave-one-out.
+A signal requires an hourly close back across the swept boundary. The target is the other end of the range. Both profiles use ATR(10). The monitor skips ambiguous two-sided sweeps, stale candles, Tokyo sessions opening Sunday and new Tokyo entries once cleanup starts.
 
-**Execution:** `reclaim_monitor.py` runs hourly; on a confirmed sweep+reclaim hourly close it places a market order with attached SL/TP. `end_session.py` (08:05 & 17:05 UTC) closes leftovers and reports P&L to Discord.
+## Risk correction and historical results
+
+One R is the distance from the simulated fill to its protective stop. Net R equals signed price change minus the configured round-trip cost, divided by this distance. The old wick-stop calculation used the sweep threshold as its starting point even though a reclaim fills at the next open. This understated risk on many trades.
+
+The original 2026 study through August 24 included 17 London gold trades. Holding all 207 entries, exits and costs fixed changes **+202.739R to +20.945R**. The win rate stays at 55.56%. Tokyo changes from +45.679R to +11.242R and London from +157.060R to +9.703R. These results supersede the previous claims.
+
+The corrected research scripts also remove gold and reject entries already outside the stop and target. A later valid setup in the session can still qualify. Three targets had already been passed in the August sample and one session produced another valid signal.
+
+| 2026 sample from January 1 | Trades | Win rate | Net R | Max drawdown |
+|---|---:|---:|---:|---:|
+| FX research through Aug 24 | 188 | 58.51% | +25.684 | 11.862R |
+| FX research through Dec 22 | 300 | 54.33% | +13.773 | 23.246R |
+| FX monitor replay through Dec 22 | 184 | 48.91% | −11.163 | 18.602R |
+
+The fixed-UTC research model preserves the original session hours, suppresses entry-bar targets and exits on the close of the specified exit bar. Doubling costs reduces the 300-trade result to −3.518R. The separate monitor replay uses the calendar, the monitor's entry cutoffs, immediate attached targets and the flat hour's opening price. It approximates fills with hourly prices and assumes checks run on time. Neither series measures broker P&L. Results depend on Yahoo Finance historical data, which may change.
+
+## Reproducing the FX backtests
+
+Use Python 3.11. The cutoff is exclusive and both verifications use a 365-day data window. Run the report after each verification to read the most recent run.
+
+```bash
+python -m pip install -r requirements.txt
+python deep_verify.py --until 2026-08-24T21:00Z
+python deep_report.py
+python deep_verify.py --until 2026-12-23
+python deep_report.py
+python backtest_monitor.py --until 2026-12-23
+```
+
+The verification double-runs each configuration and checks individual fills, stops, targets and returns against hourly bars. The monitor replay writes `results/monitor_trades.csv`. Run the offline suite with `python -m pip install pytest`, `python -m pytest -q` and `python smoke_workflows.py`. Running `test_e2e.py` directly submits a broker order using the configured account.
+
+## Scheduled operations
+
+- `asiagrab.yml` serializes runs. It uses demo mode, a configured account size of 10,000 and 1% per trade. The monitor and cleanup share the same working copy. Cleanup checks Chicago time and retries in the following hour. Manual `end` handles all tracked profiles. Manual `place` uses the older resting-order strategy.
+- `order_state.py` restores and saves the encrypted `state/orders.enc` bundle. Readable order records stay under ignored `results/`. The encryption key is derived from the existing `ETORO_USER_KEY` and mode. Resolve open sessions before rotating the key. A failed restore stops trading. A failed push needs reconciliation against the broker before retrying. The first run cannot recover positions whose records were never saved.
+- Order submission messages use the signal price. Broker history supplies confirmed results. The report marks estimates based on close prices. Unresolved orders stay in state for retry.
+- `discord-notify.yml` is manual only. Any separately configured local task running `notify.py` continues to send simulated gold messages until disabled.
+- The scripts use the repository's Globex calendar, including its metals holiday table. Check instrument-specific trading hours separately. Workflow delays, data gaps and broker fills can all change outcomes.
 
 ## Original research log
 
@@ -75,9 +114,9 @@ Note: Yahoo hourly data only reaches back ~730 days, so examples from the video 
 - `results/trades.csv` – every trade with entry/exit, side, reason (sl/tp/time), R multiple
 - `results/equity_curve.png` – cumulative R curve
 
-## Auto-trading (eToro or IG)
+## Legacy resting orders (manual, eToro or IG)
 
-Fully hands-off overnight execution. Orders rest **server-side** — no bot needs to be awake:
+This separate workflow uses resting orders and requires a session cleanup run.
 
 - `place_orders.py` (~23:05 London): computes the two sweep triggers and places resting entry orders with attached SL (1×ATR10) and TP (0.75R), sized to risk 1%
 - `end_session.py` (~09:05 London): cancels unfilled orders and closes anything still open (the backtest's time exit)
@@ -119,7 +158,7 @@ schtasks /Create /SC DAILY /ST 09:05 /TR "python \"C:\...\asia-gold-reversal\end
 
 **Run the demo account for at least 4 weeks.** Verify: sweep fills match the backtest's stop-order fill assumption, spread at 23:00–02:00 is near the modeled cost, and TP fills aren't slipping. Leveraged CFDs are high risk — most retail accounts lose money.
 
-## Discord daily signal
+## Optional simulated gold alerts
 
 `notify.py` posts the current session state to a Discord channel via webhook:
 
@@ -133,7 +172,7 @@ python notify.py --test           # verify delivery
 python notify.py                  # post current session state
 ```
 
-Schedule it with Task Scheduler (run at/after 22:10 UTC for the armed message, and optionally again ~08:10 UTC for the result):
+For an independent gold simulation, schedule it with Task Scheduler (run at/after 22:10 UTC for the armed message, and optionally again ~08:10 UTC for the result):
 
 ```powershell
 schtasks /Create /SC DAILY /ST 18:10 /TR "python \"C:\Users\Test Edon\Desktop\MatchForecast codes\asia-gold-reversal\notify.py\"" /F
