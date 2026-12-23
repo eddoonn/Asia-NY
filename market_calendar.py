@@ -33,6 +33,7 @@ session windows in both zones.
 import argparse
 from collections import namedtuple
 from datetime import timedelta
+from functools import lru_cache
 
 import pandas as pd
 
@@ -141,6 +142,7 @@ def closures(year):
     return out
 
 
+@lru_cache(maxsize=8)
 def _closures_near(year):
     """Windows declared in the neighbouring years too, so a New Year window that
     starts in December is still visible in January."""
@@ -157,7 +159,10 @@ def _ct(day, hour, minute=0):
     are absolute, so adding 17h to a midnight that fell before the DST change
     lands on 16:00 CT, not 17:00 CT.
     """
-    return pd.Timestamp(f"{day:%Y-%m-%d} {hour:02d}:{minute:02d}", tz=CT)
+    # The London profile is also evaluated on Sunday evening. Its 02:00
+    # boundary does not exist on the spring-forward Sunday in Chicago.
+    return pd.Timestamp(f"{day:%Y-%m-%d} {hour:02d}:{minute:02d}").tz_localize(
+        CT, nonexistent="shift_forward")
 
 
 def _sunday_open(local):

@@ -227,7 +227,7 @@ def run_digest(args, webhook):
         print(f"Digest for the week ending {week_end:%Y-%m-%d} already sent - skipping")
         return
 
-    status = send(webhook, embed)
+    status = send(webhook, embed, content="Simulated weekly results from market data")
     print(f"Digest sent, HTTP {status} - {key}")
     print(f"  {info['counts']} net {info['net_r']:+.2f}R")
     if not args.no_state:

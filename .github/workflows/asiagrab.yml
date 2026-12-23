@@ -2,108 +2,88 @@ name: asia-grab
 
 on:
   schedule:
-    - cron: '5 8 * * *'
-    - cron: '5 17 * * *'
-    - cron: '5 22,23,0-10,7-13 * * *'
+    - cron: '5 0-7,11-13,22-23 * * *'
+    - cron: '5 8-10 * * *'    # Tokyo cleanup and overlapping London monitor
+    - cron: '5 17-19 * * *'   # London cleanup, including winter and retry
   workflow_dispatch:
     inputs:
       job:
-        description: 'Which script to run'
+        description: 'Manual end closes all tracked profiles'
         required: true
-        default: 'monitor'
+        default: monitor
         type: choice
         options: [monitor, end, place]
 
 permissions:
   contents: write
 
+concurrency:
+  group: asia-orders
+  cancel-in-progress: false
+
 jobs:
-  monitor:
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.job == 'monitor' || github.event_name == 'schedule'
+  session:
     runs-on: ubuntu-latest
+    env:
+      ETORO_MODE: demo
+      BROKER: etoro
+      ACCOUNT_SIZE: '10000'
+      RISK_PCT: '1.0'
+      RISK_MODE: each
+      SKIP_SUNDAY: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Take the latest state after acquiring the concurrency slot.
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
-      - name: Sweep-reclaim hourly monitor
+      - name: Restore encrypted broker state
+        id: restore
+        env:
+          ETORO_USER_KEY: ${{ secrets.ETORO_USER_KEY }}
+        run: python order_state.py restore
+      - name: End due session
+        if: github.event.schedule == '5 8-10 * * *' || github.event.schedule == '5 17-19 * * *' || inputs.job == 'end'
         env:
           ETORO_PUBLIC_KEY: ${{ secrets.ETORO_PUBLIC_KEY }}
           ETORO_USER_KEY: ${{ secrets.ETORO_USER_KEY }}
-          ETORO_MODE: demo
-          BROKER: etoro
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          ACCOUNT_SIZE: '10000'
-          RISK_PCT: '1.0'
-          RISK_MODE: each
-          SKIP_SUNDAY: '1'
-        run: python reclaim_monitor.py --force
-      - name: Persist monitor state
         run: |
-          git config user.name "asiagrab-bot"
-          git config user.email "bot@asiagrab"
-          git add results/reclaim_session.json || echo "no state"
-          git commit -m "monitor state $(date -u +%F_%H)" || echo "nothing to commit"
-          git push
-
-  place:
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.job == 'place'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - name: Place session orders
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            python end_session.py --broker etoro --auto
+          else
+            python end_session.py --broker etoro
+          fi
+      - name: Monitor hourly reclaims and announce submitted orders
+        if: (github.event_name == 'schedule' && github.event.schedule != '5 17-19 * * *') || inputs.job == 'monitor'
         env:
           ETORO_PUBLIC_KEY: ${{ secrets.ETORO_PUBLIC_KEY }}
           ETORO_USER_KEY: ${{ secrets.ETORO_USER_KEY }}
-          ETORO_MODE: demo
-          ETORO_SYMBOL: GOLD.24-7
-          ETORO_SYMBOLS: GOLD.24-7,EURUSD,GBPUSD,USDJPY
-          RISK_MODE: each
-          BROKER: etoro
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          ACCOUNT_SIZE: '10000'
-          RISK_PCT: '1.0'
-          SKIP_SUNDAY: '1'
+        run: python reclaim_monitor.py
+      - name: Place legacy resting orders on request only
+        if: inputs.job == 'place'
+        env:
+          ETORO_PUBLIC_KEY: ${{ secrets.ETORO_PUBLIC_KEY }}
+          ETORO_USER_KEY: ${{ secrets.ETORO_USER_KEY }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python place_orders.py --broker etoro
-      - name: Save session state
-        run: |
-          git config user.name "asiagrab-bot"
-          git config user.email "bot@asiagrab"
-          git add results/etoro_session.json
-          git commit -m "session state $(date -u +%F)" || echo "nothing to commit"
-          git push
-
-  end:
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.job == 'end' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - name: End session and report P&L
+      - name: Persist only changed order state, even after partial failures
+        if: always() && steps.restore.outcome == 'success'
         env:
-          ETORO_PUBLIC_KEY: ${{ secrets.ETORO_PUBLIC_KEY }}
           ETORO_USER_KEY: ${{ secrets.ETORO_USER_KEY }}
-          ETORO_MODE: demo
-          ETORO_SYMBOL: GOLD.24-7
-          ETORO_SYMBOLS: GOLD.24-7,EURUSD,GBPUSD,USDJPY
-          RISK_MODE: each
-          BROKER: etoro
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: |
-          H=$(date -u +%H)
-          if [ "$H" = "08" ]; then python end_session.py --broker etoro --profile tokyo; else python end_session.py --broker etoro --profile london; fi
-      - name: Clear session state
-        run: |
-          git config user.name "asiagrab-bot"
-          git config user.email "bot@asiagrab"
-          git rm -f results/etoro_session.json results/reclaim_session.json || echo "no state"
-          git commit -m "clear session state $(date -u +%F_%H)" || echo "nothing to commit"
-          git push
+          python order_state.py save
+          if [ -f state/orders.enc ] || git ls-files --error-unmatch state/orders.enc >/dev/null 2>&1; then
+            git add -A -- state/orders.enc
+            if ! git diff --cached --quiet; then
+              git config user.name "asiagrab-bot"
+              git config user.email "bot@asiagrab"
+              git commit -m "Update encrypted order state"
+              git pull --rebase origin "$GITHUB_REF_NAME"
+              git push origin "HEAD:$GITHUB_REF_NAME"
+            fi
+          fi

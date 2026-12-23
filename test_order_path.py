@@ -125,14 +125,14 @@ def test_the_asia_cleanup_owns_its_own_flat_in_both_seasons():
     # Summer: flat 08:00 UTC, so the 08:05 and 09:05 crons are the Asia cleanup.
     assert end_session.which_profile(ts("2026-09-09 08:05")) == "tokyo"
     assert end_session.which_profile(ts("2026-09-09 09:05")) == "tokyo"
-    assert end_session.which_profile(ts("2026-09-09 07:05")) == "london"
+    assert end_session.which_profile(ts("2026-09-09 07:05")) is None
     assert end_session.which_profile(ts("2026-09-09 17:05")) == "london"
     # Winter: the flat is 09:00 UTC. A hardcoded 08:00 would clean up the wrong
     # session and leave the Asia orders resting - which is the whole point.
-    assert end_session.which_profile(ts("2026-12-09 08:05")) == "london"
+    assert end_session.which_profile(ts("2026-12-09 08:05")) is None
     assert end_session.which_profile(ts("2026-12-09 09:05")) == "tokyo"
     assert end_session.which_profile(ts("2026-12-09 10:05")) == "tokyo"
-    assert end_session.which_profile(ts("2026-12-09 11:05")) == "london"
+    assert end_session.which_profile(ts("2026-12-09 11:05")) is None
 
 
 def test_flat_hour_matches_the_calendar():
@@ -215,7 +215,7 @@ def test_reclaim_tokyo_arms_inside_the_globex_window_only():
         summer = reclaim_monitor.check_signal(
             None, tokyo, "USDJPY", "USDJPY=X", 100.0,
             ts("2026-09-08 23:05").to_pydatetime(), state, True)
-        assert summer is not None, "summer: 23:05 UTC is inside the session"
+        assert summer is None, "a future 01:00 sweep cannot fire at 23:05"
         winter = reclaim_monitor.check_signal(
             None, tokyo, "USDJPY", "USDJPY=X", 100.0,
             ts("2026-12-08 22:05").to_pydatetime(), state, True)

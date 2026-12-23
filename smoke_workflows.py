@@ -202,8 +202,9 @@ def run_command(script, args, as_of, state_dir):
         with frozen_data(as_of), contextlib.redirect_stdout(buf):
             try:
                 runpy.run_path(path, run_name="__main__")
-            except SystemExit:
-                pass
+            except SystemExit as exc:
+                if exc.code not in (0, None):
+                    print(f"EXCEPTION SystemExit: {exc.code}")
             except Exception as exc:            # noqa: BLE001
                 print(f"EXCEPTION {type(exc).__name__}: {exc}")
     finally:
@@ -255,6 +256,13 @@ def main():
             for start in windows:
                 for fire in fire_times(cron, start, start + timedelta(days=7)):
                     for script, c_args in cmds:
+                        # Persistence has no broker actions. Exercise its
+                        # encrypted round trip separately in test_reclaim.py.
+                        if script == "order_state.py":
+                            continue
+                        if script == "end_session.py" and "--auto" not in c_args and any(
+                                s == script and "--auto" in a for s, a in cmds):
+                            continue  # manual close-all branch
                         key = (script, tuple(c_args), fire)
                         if key in seen:
                             continue
@@ -274,6 +282,9 @@ def main():
             if out is None:
                 print(f"  SKIP {script} (not in this drop-in)")
                 continue
+            if "EXCEPTION " in out:
+                print(f"Failed to replay {script} at {as_of}: {out}")
+                return 1
             acted = bool(ACTION_RE.search(out))
             blocked = bool(BLOCKED_RE.search(out))
             live = is_open(as_of)
@@ -311,10 +322,7 @@ def main():
 
 
 def default_workflows():
-    base = os.path.expanduser(
-        os.environ.get("MF_ROOT", "~/Desktop/MatchForecast codes"))
-    return [os.path.join(base, r, ".github", "workflows")
-            for r in ("Asia-NY-repo", "asia-gold-reversal")]
+    return [os.path.join(HERE, ".github", "workflows")]
 
 
 def add_repo_paths(roots):

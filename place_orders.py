@@ -10,6 +10,7 @@ from config import load_env
 from market_calendar import closure, is_open, session_window, to_ct
 from notify import (etoro_symbols, load_webhook, reference_levels, send,
                     signal_symbol_for)
+from order_state import RESTING, read_orders, save_orders
 from strategy import add_atr, ny_levels
 
 # Which session is running is asked of the calendar, never inferred from the
@@ -61,6 +62,7 @@ def is_sunday_session(now=None):
 
 
 def main():
+    load_env()
     p = argparse.ArgumentParser(description="Place Asia-grab stop orders")
     p.add_argument("--symbol", default="GC=F")
     p.add_argument("--broker", choices=["ig", "etoro"], default=os.environ.get("BROKER", "ig"))
@@ -71,7 +73,6 @@ def main():
                    help="pin the clock to this UTC timestamp (ISO-8601); for tests/backfill")
     args = p.parse_args()
 
-    load_env()
     account = float(os.environ.get("ACCOUNT_SIZE", "10000"))
     risk_pct = float(os.environ.get("RISK_PCT", "1.0"))
     now = parse_as_of(args.as_of)
@@ -162,7 +163,6 @@ def fx_quote_is_jpy(symbol):
 
 
 def run_etoro(account, risk_pct, dry, now=None):
-    import json
     from etoro_client import EtoroClient
 
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
@@ -180,6 +180,7 @@ def run_etoro(account, risk_pct, dry, now=None):
     print(f"risk {risk_total:.2f} total -> {per_risk:.2f} per instrument ({mode})")
 
     client = None
+    state = read_orders(RESTING)
     all_orders = []
     lines = []
     window = session_window(now)
@@ -193,6 +194,9 @@ def run_etoro(account, risk_pct, dry, now=None):
             if dry:
                 lines.append((sym, f"SHORT {s_level:,.5f} · LONG {l_level:,.5f} · "
                                    f"SL {s_dist:,.5f} · TP {l_dist:,.5f}"))
+                continue
+            if any(o.get("symbol") == sym for o in state["orders"]):
+                lines.append((sym, "Already tracked. Skipped."))
                 continue
             if client is None:
                 client = EtoroClient()
@@ -220,12 +224,17 @@ def run_etoro(account, risk_pct, dry, now=None):
             for txn, trigger, sl, tp in (
                     ("sellShort", s_level, s_level + s_dist, s_level - l_dist),
                     ("buy", l_level, l_level - s_dist, l_level + l_dist)):
+                digits = 2 if sym.upper().startswith("GOLD") else (3 if fx_quote_is_jpy(sym) else 5)
+                trigger, sl, tp = (round(x, digits) for x in (trigger, sl, tp))
                 r = client.place_mit(inst, txn, trigger, sl, tp, units, leverage=leverage)
-                all_orders.append({"order_id": r.get("orderId"), "reference_id": r.get("referenceId"),
-                                   "transaction": txn, "symbol": sym,
-                                   "trigger": trigger, "sl": sl, "tp": tp,
-                                   "units": units, "risk_amount": per_risk,
-                                   "instrument_id": instrument_id})
+                if not r.get("orderId"):
+                    raise RuntimeError("Missing broker order ID")
+                order = {"order_id": r["orderId"], "reference_id": r.get("referenceId"),
+                         "side": txn, "symbol": sym, "entry": trigger, "sl": sl, "tp": tp,
+                         "units": units, "risk_amount": per_risk, "instrument_id": instrument_id}
+                all_orders.append(order)
+                state["orders"].append(order)
+                save_orders(RESTING, state)
             lines.append((sym, f"SHORT {s_level:,.5f} · LONG {l_level:,.5f} · "
                                f"SL {s_dist:,.5f} · TP {l_dist:,.5f} · {units} units @{leverage}x"))
             print(f"{sym}: placed 2 MIT orders (risk {per_risk:.2f})")
@@ -239,10 +248,6 @@ def run_etoro(account, risk_pct, dry, now=None):
             print(f"DRYRUN ORDER place {sym} {desc}")
         print("DRY RUN - no orders placed")
         return
-
-    os.makedirs("results", exist_ok=True)
-    with open("results/etoro_session.json", "w") as f:
-        json.dump({"orders": all_orders, "risk_amount": risk_total}, f, indent=2)
 
     hook = load_webhook()
     if hook:

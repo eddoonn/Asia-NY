@@ -557,7 +557,7 @@ def run_trigger(state, symbol, webhook, state_path=STATE_PATH, force=False,
         return key, None, False
     if dry_run:
         return key, embed, False
-    send(webhook, embed)
+    send(webhook, embed, content="Simulated signal from market data")
     # `trigger_session`, not `session`: the daily message owns that name, and the
     # whole point of the named-key state file is that one message cannot unsend
     # another one's record.
@@ -627,6 +627,9 @@ def main():
         raise SystemExit("No webhook found. Put DISCORD_WEBHOOK=... in .env")
 
     if args.test and not args.trigger:
+        if args.dry_run:
+            print(json.dumps(hello_embed(), indent=2))
+            return
         status = send(webhook, hello_embed())
         print(f"Test sent, HTTP {status}")
         return
@@ -696,7 +699,7 @@ def main():
         print(f"DRY RUN — {key}")
         print(json.dumps(embed, indent=2, default=str))
         return
-    status = send(webhook, embed)
+    status = send(webhook, embed, content="Simulated signal from market data")
     print(f"Signal sent, HTTP {status} - {key}")
 
     if not args.no_state:
