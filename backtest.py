@@ -11,8 +11,9 @@ import yfinance as yf
 from strategy import add_atr, session_mask, asia_day_ids, ny_levels, find_trades, summarize, atr_values
 
 
-def load_data(symbol: str, period: str, interval: str) -> pd.DataFrame:
-    df = yf.download(symbol, period=period, interval=interval, progress=False, auto_adjust=False)
+def load_data(symbol: str, period: str | None, interval: str, *, start=None, end=None) -> pd.DataFrame:
+    dates = {"period": period} if period else {"start": start, "end": end}
+    df = yf.download(symbol, interval=interval, progress=False, auto_adjust=False, **dates)
     if df.empty:
         raise SystemExit(f"No data returned for {symbol}")
     if isinstance(df.columns, pd.MultiIndex):

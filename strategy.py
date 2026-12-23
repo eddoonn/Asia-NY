@@ -152,36 +152,28 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
             else:
                 side = "short" if short_trig else "long"
             level = rh + buf if side == "short" else rl - buf
-            risk = atr_mult * a
-            if side == "short":
-                sl = level + risk
-                tp = rl if tp_mode == "opposite" else level - rr * risk
-            else:
-                sl = level - risk
-                tp = rh if tp_mode == "opposite" else level + rr * risk
+            epos = pos if entry_mode == "stop" else pos + 1
+            if epos >= n:
+                continue
+            entry_px = level if entry_mode == "stop" else o[epos]
+            direction = 1 if side == "long" else -1
             if sl_mode == "wick":
-                if side == "short":
-                    wick = h[pos]
-                    sl = wick + wick_buffer * a
-                    risk = sl - level
-                    tp = rl if tp_mode == "opposite" else level - rr * risk
-                else:
-                    wick = l[pos]
-                    sl = wick - wick_buffer * a
-                    risk = level - sl
-                    tp = rh if tp_mode == "opposite" else level + rr * risk
-                if risk <= 0:
-                    continue
-            if entry_mode == "stop":
-                entry = (side, pos, float(level), float(sl), float(tp), float(risk))
-            elif entry_mode == "stop-next":
-                if pos + 1 >= n:
-                    continue
-                entry = (side, pos + 1, float(o[pos + 1]), float(sl), float(tp), float(risk))
+                wick = l[pos] if side == "long" else h[pos]
+                sl = wick - direction * wick_buffer * a
             else:
-                if pos + 1 >= n:
-                    continue
-                entry = (side, pos + 1, float(o[pos + 1]), float(sl), float(tp), float(risk))
+                sl = level - direction * atr_mult * a
+            # A sweep is a signal. For next-bar fills the distance to the
+            # protective stop must start at the actual simulated entry.
+            risk = direction * (entry_px - sl)
+            if not np.isfinite(risk) or risk <= 0:
+                continue
+            if tp_mode == "opposite":
+                tp = rh if side == "long" else rl
+                if not np.isfinite(tp) or direction * (tp - entry_px) <= 0:
+                    continue  # the next open already passed the target
+            else:
+                tp = entry_px + direction * rr * risk
+            entry = (side, epos, float(entry_px), float(sl), float(tp), float(risk))
             break
         if entry is None:
             continue
@@ -221,6 +213,7 @@ def find_trades(df, asia_mask, asia_day_id, levels, rr, atr_mult, entry_buffer, 
         trades.append({
             "date": index[seg[0]].date(), "side": side,
             "entry_time": index[epos], "entry": entry_px,
+            "risk_distance": risk,
             "sl": sl, "tp": tp,
             "exit_time": index[exit_pos], "exit": exit_px,
             "r": round(result_r, 3), "reason": reason,
@@ -238,7 +231,7 @@ def summarize(trades: list) -> dict:
     gross_win = wins.sum() if len(wins) else 0.0
     gross_loss = abs(losses.sum()) if len(losses) else 0.0
     equity = np.cumsum(r)
-    dd = (np.maximum.accumulate(equity) - equity).max() if len(equity) else 0.0
+    dd = (np.maximum.accumulate(np.r_[0, equity])[1:] - equity).max()
 
     streak = 0
     max_w = max_l = 0

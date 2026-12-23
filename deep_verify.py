@@ -1,4 +1,4 @@
-import math
+import argparse
 import os
 
 import numpy as np
@@ -13,25 +13,17 @@ TOKYO = dict(trigger=(22, 10), reference=(19, 21), exit=8, ebuf=1.0, wb=0.5,
                           ("GBPJPY", "GBPJPY=X", 0.012), ("AUDJPY", "AUDJPY=X", 0.008)])
 LONDON = dict(trigger=(7, 13), reference=(22, 10), exit=17, ebuf=0.5, wb=0.25,
               instruments=[("EURUSD", "EURUSD=X", 0.0001), ("GBPUSD", "GBPUSD=X", 0.00015),
-                           ("USDJPY", "USDJPY=X", 0.005), ("GOLD", "GC=F", 0.5)])
+                           ("USDJPY", "USDJPY=X", 0.005)])
 
 
-def collect(cfg, tag):
+def collect(cfg, datasets):
     out = []
     for name, sym, cost in cfg["instruments"]:
-        df = load_data(sym, "365d", "60m")
-        add_atr(df, 10)
-        s1, t1 = run_config(df, cfg["trigger"], cfg["reference"], 0.0, 1.0, cfg["ebuf"],
+        df = datasets[sym]
+        _, t1 = run_config(df, cfg["trigger"], cfg["reference"], 0.0, 1.0, cfg["ebuf"],
                             "reclaim", "opposite", cfg["exit"], cost=cost,
                             skip_sunday=True, entry_bar_tp=False, sl_mode="wick",
                             wick_buffer=cfg["wb"])
-        s2, t2 = run_config(df, cfg["trigger"], cfg["reference"], 0.0, 1.0, cfg["ebuf"],
-                            "reclaim", "opposite", cfg["exit"], cost=cost,
-                            skip_sunday=True, entry_bar_tp=False, sl_mode="wick",
-                            wick_buffer=cfg["wb"])
-        k1 = [(t["entry_time"], t["side"], t["r"]) for t in t1]
-        k2 = [(t["entry_time"], t["side"], t["r"]) for t in t2]
-        assert k1 == k2, f"non-deterministic engine on {name}"
         for t in t1:
             t["symbol"] = name
         out.extend(t1)
@@ -102,14 +94,16 @@ def rederive(trades, df, cfg, name):
             reclaim = c[tpos] < rh
             sl = h[tpos] + cfg["wb"] * a
             tp = rl
-            risk = sl - (rh + buf)
         else:
             touch = l[tpos] <= rl - buf
             reclaim = c[tpos] > rl
             sl = l[tpos] - cfg["wb"] * a
             tp = rh
-            risk = (rl - buf) - sl
-        if not (touch and reclaim):
+        risk = (sl - o[epos]) if t["side"] == "short" else (o[epos] - sl)
+        if not np.isfinite(risk) or risk <= 0 or not np.isclose(risk, t["risk_distance"]):
+            mismatches.append((t, "bad entry-to-stop risk"))
+            continue
+        if not (touch and reclaim and min(tp, sl) < o[epos] < max(tp, sl)):
             mismatches.append((t, f"conditions not met (touch={touch}, reclaim={reclaim})"))
             continue
         if abs(float(o[epos]) - t["entry"]) > 1e-6:
@@ -119,10 +113,7 @@ def rederive(trades, df, cfg, name):
             mismatches.append((t, f"SL/TP derived ({sl:.5f},{tp:.5f}) vs ({t['sl']:.5f},{t['tp']:.5f})"))
             continue
         exit_r = None
-        cost = dict(cfg["instruments"]).get(name, 0.0) if isinstance(cfg["instruments"][0], dict) else 0.0
-        for inst in cfg["instruments"]:
-            if inst[0] == name:
-                cost = inst[2]
+        cost = next(c for symbol, _, c in cfg["instruments"] if symbol == name)
         for p in range(epos, len(idx)):
             first = (p == epos)
             if t["side"] == "short":
@@ -132,7 +123,8 @@ def rederive(trades, df, cfg, name):
                 hit_sl = l[p] <= sl
                 hit_tp = (h[p] >= tp) and not first
             if hit_sl:
-                exit_r = (-risk - cost) / risk
+                pnl = (o[epos] - sl) if t["side"] == "short" else (sl - o[epos])
+                exit_r = (pnl - cost) / risk
                 break
             if hit_tp:
                 pnl = (t["entry"] - tp) if t["side"] == "short" else (tp - t["entry"])
@@ -146,7 +138,7 @@ def rederive(trades, df, cfg, name):
             p = len(idx) - 1
             pnl = (t["entry"] - c[p]) if t["side"] == "short" else (c[p] - t["entry"])
             exit_r = (pnl - cost) / risk
-        if abs(exit_r - t["r"]) > 0.02:
+        if not np.isfinite(exit_r) or abs(exit_r - t["r"]) > 0.00051:
             mismatches.append((t, f"R derived {exit_r:.3f} vs recorded {t['r']}"))
             continue
         verified += 1
@@ -154,26 +146,33 @@ def rederive(trades, df, cfg, name):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Verify 2026 FX reclaims on a fixed 365-day window")
+    parser.add_argument("--until", help="exclusive UTC cutoff, e.g. 2026-08-24T21:00Z")
+    args = parser.parse_args()
+    end = pd.to_datetime(args.until, utc=True) if args.until else pd.Timestamp.now(tz="UTC").normalize()
+    start = end - pd.Timedelta(days=365)
+    print(f"Data window {start} to {end} (exclusive)")
     print("=== STEP 1: 2026 DATA AUDIT ===")
     datasets = {}
     for _, sym, _c in TOKYO["instruments"] + LONDON["instruments"]:
         if sym in datasets:
             continue
-        df = load_data(sym, "365d", "60m")
+        df = load_data(sym, None, "60m", start=start, end=end)
         add_atr(df, 10)
         d26 = df[df.index.year == 2026]
         bad = int((d26["High"] < d26["Low"]).sum())
         flat = int((d26["High"] == d26["Low"]).sum())
         dup = int(len(d26) - len(d26.index.unique()))
         print(f"{sym}: {len(d26)} bars | High<Low {bad} | High==Low {flat} | dupes {dup}")
-        assert bad == 0 and dup == 0
+        if d26.empty or bad or dup or d26.isna().any().any() or not df.index.is_monotonic_increasing:
+            raise ValueError(f"Incomplete or invalid 2026 price data for {sym}")
         datasets[sym] = df
 
     print("\n=== STEP 2: REPRODUCIBILITY (double run) ===")
     all_trades = {}
     for sname, cfg in (("Tokyo", TOKYO), ("London", LONDON)):
-        ta = collect(cfg, "a")
-        tb = collect(cfg, "b")
+        ta = collect(cfg, datasets)
+        tb = collect(cfg, datasets)
         ka = [(x["entry_time"], x["symbol"], x["side"], x["r"]) for x in ta]
         kb = [(x["entry_time"], x["symbol"], x["side"], x["r"]) for x in tb]
         assert ka == kb, f"non-deterministic {sname}"
@@ -198,6 +197,7 @@ def main():
         ok = ok and tm == 0
 
     if ok:
+        os.makedirs("results", exist_ok=True)
         pd.to_pickle(all_trades, "results/deep_trades_2026.pkl")
         print("\nAll checks passed. State saved to results/deep_trades_2026.pkl")
     else:

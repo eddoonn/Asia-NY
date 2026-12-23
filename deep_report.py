@@ -27,7 +27,7 @@ def month_table(t, label):
         se = r.std(ddof=1) / math.sqrt(n) if n > 1 else 0
         tt = mean / se if se > 0 else 0.0
         eq = pd.Series(r).cumsum()
-        dd = float((eq.cummax() - eq).max())
+        dd = float((eq.cummax().clip(lower=0) - eq).max())
         days = mdf.groupby(mdf["entry_time"].dt.date)["r"].sum()
         rows.append({"month": m, "tr": n, "win%": round(100 * w / n, 1),
                      "wr95ci": f"{lo:.0f}-{hi:.0f}", "R": round(r.sum(), 2),
@@ -64,7 +64,7 @@ def main():
 
     frames = []
     for sname in ("Tokyo", "London"):
-        t = pd.DataFrame(trades[sname])
+        t = pd.DataFrame(trades[sname]).sort_values(["entry_time", "symbol"])
         print(f"\n{'='*70}\n{sname.upper()} RECLAIM — 2026 ({len(t)} trades, verified)\n{'='*70}")
         overall_r = t["r"].to_numpy()
         w = int((overall_r > 0).sum())
@@ -82,14 +82,14 @@ def main():
         t["strategy"] = sname
         frames.append(t)
 
-    comb = pd.concat(frames).sort_values("entry_time").reset_index(drop=True)
+    comb = pd.concat(frames).sort_values(["entry_time", "strategy", "symbol"]).reset_index(drop=True)
     print(f"\n{'='*70}\nCOMBINED PORTFOLIO — {len(comb)} trades\n{'='*70}")
     r = comb["r"].to_numpy()
     w = int((r > 0).sum())
     mean = r.mean()
     se = r.std(ddof=1) / math.sqrt(len(r))
     eq = pd.Series(r).cumsum()
-    dd = float((eq.cummax() - eq).max())
+    dd = float((eq.cummax().clip(lower=0) - eq).max())
     print(f"TOTAL: {len(comb)} trades | WR {100*w/len(comb):.1f}% | {r.sum():+.2f}R | "
           f"mean {mean:+.3f}R | t {mean/se:+.2f} | maxDD {dd:.2f}R | "
           f"{r.sum()*RISK:+,.0f} USD at {RISK:.0f}/trade")

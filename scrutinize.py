@@ -24,10 +24,10 @@ def stress_costs(data):
                 a = data[sym]["atrs"][10]
                 s, trades = run_config(df, cfg["trigger"], cfg["reference"], 0.0, 1.0,
                                        cfg["ebuf"], "reclaim", "opposite", cfg["exit"],
-                                       cost=cost * mult, skip_sunday=True,
+                                       atr=a, cost=cost * mult, skip_sunday=True,
                                        entry_bar_tp=False, sl_mode="wick",
                                        wick_buffer=cfg["wb"])
-                tr.extend(trades)
+                tr.extend(t for t in trades if t["entry_time"].year == 2026)
             n, tot, mean = totals(tr)
             line.append(f"{sname}: {n} trades {tot:+.1f}R (avg {mean:+.3f})")
         print(f"  cost x{mult}: " + " | ".join(line))
@@ -79,7 +79,7 @@ def neighborhood(data):
 
 
 def bootstrap():
-    print("\n--- D. BOOTSTRAP MONTE CARLO (10,000 resamples of the 207 trades) ---")
+    print("\n--- D. BOOTSTRAP MONTE CARLO (10,000 resamples) ---")
     trades = pd.read_pickle("results/deep_trades_2026.pkl")
     r = np.array([t["r"] for s in trades for t in trades[s]])
     rng = np.random.default_rng(42)
