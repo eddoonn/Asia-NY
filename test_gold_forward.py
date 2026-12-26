@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,12 @@ class ForwardTests(unittest.TestCase):
         self.client.send.return_value = "id"
         self.feed = Mock()
         self.feed.rate.side_effect = lambda: (100.0, 100.25, self.t)
+        self.feed.next_exit.side_effect = self.tick
+        self.slot = Mock()
+        self.slot.load.return_value = None
+        self.slot.save.side_effect = lambda pos: setattr(
+            self.slot.load, "return_value", deepcopy(pos)
+        )
         self.q = Quote("long", 1, 100.0, 98.0, 103.0, "ENTRY")
         self.enterContext(patch.object(g, "now", side_effect=lambda: self.t))
         self.enterContext(patch.object(g, "until", side_effect=self.wait))
@@ -35,9 +42,20 @@ class ForwardTests(unittest.TestCase):
         self.assertGreaterEqual(t, self.t)
         self.t = t
 
+    def tick(self, pos, restore):
+        next_events = [self.t + 10 * g.MINUTE, pos.flat]
+        for moment in (pos.start + f.HANDOFF, pos.flat - g.MINUTE):
+            if self.t < moment:
+                next_events.append(moment)
+        if self.t < pos.flat and self.t != pos.flat - g.MINUTE:
+            self.t = min(next_events)
+        elif pos.reminded:
+            self.t = pos.flat
+        return pos.observe(100.5, 100.75, self.t)
+
     def test_full_evening_and_cutoff(self):
         self.snap.return_value = (75, self.q)
-        f.forward("first", self.feed, self.client)
+        f.forward("first", self.feed, self.client, self.slot)
         values = dict(i.split("=", 1) for i in self.output.read_text().splitlines())
         self.assertEqual(values, dict(previous="sent", session=self.start.isoformat()))
         self.assertEqual(self.t, self.start + f.HANDOFF)
@@ -45,13 +63,15 @@ class ForwardTests(unittest.TestCase):
         with patch.dict(
             os.environ, {"SESSION": values["session"], "PREVIOUS": values["previous"]}
         ):
-            f.forward("second", self.feed, self.client)
-        self.assertEqual(self.client.send.call_count, 2)
+            f.forward("second", self.feed, self.client, self.slot)
+        self.assertEqual(self.client.send.call_count, 3)
         self.assertIn("DEMO ENTRY", self.client.send.call_args_list[0].args[0])
         self.assertIn("time exit", self.client.send.call_args_list[1].args[0])
-        self.assertEqual(self.t, self.start + 599 * g.MINUTE)
+        self.assertIn("SESSION CLOSE", self.client.send.call_args_list[-1].args[0])
+        self.assertIn("+0.11R", self.client.send.call_args_list[-1].args[0])
+        self.assertEqual(self.t, self.start + 600 * g.MINUTE)
         self.assertEqual(self.pulse.call_args.args, (self.start, "done"))
-        self.assertGreater(self.pulse.call_count, 25)
+        self.assertGreater(self.pulse.call_count, 20)
 
     def test_all_checks_covered_once_across_handoff_and_dst(self):
         for s in ["2026-12-17 23:00Z", "2026-07-09 22:00Z"]:
@@ -89,7 +109,7 @@ class ForwardTests(unittest.TestCase):
         self.snap.return_value = (300, self.q)
         f.forward("first", self.feed, self.client)
         f.forward("first", self.feed, self.client)
-        self.assertEqual(self.client.send.call_count, 2)
+        self.assertEqual(self.client.send.call_count, 3)
         self.assertFalse(self.output.exists())
 
     def test_ambiguous_timeout_stops(self):

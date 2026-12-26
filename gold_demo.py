@@ -6,10 +6,13 @@ import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 import pandas as pd
 import requests
 
+from gold_exits import Position
+from gold_prices import Prices
 from gold_rules import (
     HOUR,
     MINUTE,
@@ -51,6 +54,7 @@ class Feed:
         }
         self.previous = None
         self.last = 0.0
+        self.stream = Prices(self.headers)
 
     def get(self, path):
         time.sleep(max(0.0, 1.1 - (time.monotonic() - self.last)))
@@ -105,6 +109,83 @@ class Feed:
         if not (0 < bid <= ask < math.inf) or pd.isna(stamp):
             raise Problem("Invalid GOLD quote")
         return bid, ask, stamp
+
+    def exit_bars(self, pos, first, through):
+        if pos.long:
+            return self.history("OneMinute", 1000).loc[first:through]
+        # Only ask bars can settle a short. A recent bid is not a substitute.
+        query = urlencode(
+            dict(
+                interval="1m",
+                side="ask",
+                limit=1000,
+                **{
+                    "from": first.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "to": (through + MINUTE).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            )
+        )
+        reply = self.get("/api/v1/data/instruments/18/candles?" + query)
+        if (
+            reply["instrumentId"] != 18
+            or reply["side"] != "ask"
+            or reply["interval"] != "1m"
+            or reply["pagination"]["hasNext"]
+        ):
+            raise Problem("Unexpected historical asks")
+        frame = pd.DataFrame(reply["results"])
+        frame.index = pd.to_datetime(frame.pop("time"), utc=True)
+        return (
+            frame.rename(columns=str.title)[OHLC]
+            .astype(float)
+            .sort_index()
+            .loc[first:through]
+        )
+
+    def recover(self, pos, through):
+        first = max(pos.entered.ceil("min"), pos.last.floor("min"))
+        if first > pos.last:
+            # The first candle may include prices from before the entry alert.
+            pos.incomplete = True
+        through = min(pos.flat, through.floor("min"))
+        if first > through:
+            pos.incomplete = True
+            return None
+        try:
+            bars = self.exit_bars(pos, first, through)
+            hourly_inputs(bars)
+            for stamp in pd.date_range(first, through, freq="min"):
+                if stamp not in bars.index:
+                    pos.incomplete = True
+                    continue
+                bar = bars.loc[stamp]
+                hit = pos.candle(stamp, bar.Open, bar.High, bar.Low)
+                if hit:
+                    return hit
+        except Exception:
+            pos.incomplete = True
+        return None
+
+    def next_exit(self, pos, restore=False):
+        # Start buffering new quotes before reading missed candles.
+        self.stream.open()
+        if restore or self.stream.gap:
+            self.stream.gap = False
+            hit = self.recover(pos, now())
+            if hit:
+                return hit
+        tick = self.stream.read()
+        if tick is None:
+            if self.stream.ws is None:
+                pos.incomplete = True
+            tick = self.rate()
+        bid, ask, stamp = tick
+        current = now()
+        if stamp > current + 2 * SEC:
+            raise Problem("Future exit quote")
+        if current - max(stamp, pos.last) > 60 * SEC:
+            raise Problem("Stale exit feed")
+        return pos.observe(bid, ask, stamp)
 
 
 class Discord:
@@ -216,12 +297,37 @@ def message(trade, offset, stamp, flat, deadline):
 
 
 class Journal:
-    def __init__(self, path):
+    def __init__(self, path, store=None):
+        self.store = store
+        self.position = None
+        self.outcome = None
+        self.restored = False
+        self.dirty = False
         self.db = sqlite3.connect(path)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS events "
             "(session TEXT, kind TEXT, at TEXT, result TEXT, body TEXT, PRIMARY KEY(session,kind))"
         )
+
+    def save(self):
+        if self.store:
+            self.dirty = True
+            self.store.save(self.position)
+            self.dirty = False
+
+    def restore(self, start):
+        if self.store:
+            pos = self.store.load()
+            if pos is not None and pos.start == start:
+                if pos.phase == "posting":
+                    raise Problem(
+                        "Previous result delivery is unconfirmed. Check Discord."
+                    )
+                self.position = pos
+                self.restored = True
+                self.record(start, "entry", "sent earlier")
+                if pos.phase == "closed":
+                    self.record(start, "exit", "sent earlier")
 
     def lookup(self, key, kind):
         row = self.db.execute(
@@ -280,6 +386,9 @@ def evaluate(start, poll, feed, discord, journal):
         return
     # Confirm the channel in advance rather than adding a round trip at signal time.
     discord.verify()
+    # Buffer deltas from before the pricing minute, without changing the ENTRY quote.
+    until(decision - 12 * SEC)
+    feed.stream.open()
     # If the feed comes back too late, never deliver an old signal.
     until(decision)
     while now() <= deadline:
@@ -290,34 +399,59 @@ def evaluate(start, poll, feed, discord, journal):
                 journal.record(start, "entry", trade)
             else:
                 text = message(trade, offset, stamp, flat, decision + MINUTE)
-                journal.deliver(start, "entry", text, discord, deadline)
+                if journal.deliver(start, "entry", text, discord, deadline):
+                    journal.position = Position.at_entry(start, stamp, trade)
+                    journal.save()
             return
         time.sleep(1.1)
     journal.record(start, "entry", "no fresh quote")
+
+
+def track(current, feed, discord, journal):
+    pos = journal.position
+    if pos is None or pos.phase != "open":
+        raise Problem("Missing active position after ENTRY")
+    if journal.dirty:
+        journal.save()
+    if journal.outcome is None:
+        journal.outcome = feed.next_exit(pos, journal.restored)
+        journal.restored = False
+    outcome = journal.outcome
+    if outcome is not None:
+        discord.verify()
+        pos.phase = "posting"
+        journal.save()
+        if not journal.deliver(
+            pos.start, "exit", outcome.message(pos), discord, now() + MINUTE
+        ):
+            raise Problem("Result delivery was not confirmed")
+        pos.phase = "closed"
+        journal.save()
+    elif not pos.reminded and pos.flat - MINUTE <= current < pos.flat:
+        discord.verify()
+        pos.reminded = True
+        journal.save()
+        journal.deliver(
+            pos.start,
+            "cutoff",
+            f"**GOLD · Demo time exit**\nIf your Asia demo trade is still open, "
+            f"the cutoff is <t:{int(pos.flat.timestamp())}:T> (03:00 Chicago). "
+            "Ignore if already closed. No order submitted.",
+            discord,
+            pos.flat,
+        )
+    return now()
 
 
 def step(current, feed, discord, journal):
     window = session_window(current)
     if not window:
         return next_session_open(current) + 75 * MINUTE
-    start, end = window
-    flat = end - 2 * HOUR
+    start, _ = window
     result = journal.lookup(start, "entry")
     if result is not None:
-        if result.startswith("sent ") and journal.lookup(start, "cutoff") is None:
-            if current < flat - MINUTE:
-                return flat - MINUTE
-            if current < flat + MINUTE:
-                discord.verify()
-                journal.deliver(
-                    start,
-                    "cutoff",
-                    f"**GOLD · Demo time exit**\nIf your Asia demo trade is still open, "
-                    f"the cutoff is <t:{int(flat.timestamp())}:T> (03:00 Chicago). "
-                    "Ignore if already closed. No order submitted.",
-                    discord,
-                    flat + MINUTE,
-                )
+        if result.startswith("sent ") and journal.lookup(start, "exit") is None:
+            return track(current, feed, discord, journal)
         return next_session_open(current) + 75 * MINUTE
     for n in checks(start):
         poll = start + n * MINUTE

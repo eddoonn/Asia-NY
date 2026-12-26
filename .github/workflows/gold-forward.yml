@@ -17,7 +17,7 @@ on:
         options: [check, test, forward]
 
 permissions:
-  contents: read
+  contents: write  # Compare-and-swap only the encrypted position on gold-demo-state.
   statuses: write
 
 # Overlapping runs of the live test must never price the same check.
@@ -45,13 +45,14 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install --require-hashes --only-binary=':all:' -r gold-requirements.txt
-      - run: python -m unittest test_gold_demo test_gold_forward
+      - run: python -m unittest test_gold_demo test_gold_forward test_gold_exits
       - name: Validate endpoints or test the live session
         id: phase
         env:
           MODE: ${{ inputs.mode == 'test' && 'test' || inputs.mode == 'check' && 'check' || 'first' }}
           GH_TOKEN: ${{ github.token }}
           GOLD_CAPTURE_HEALTH: '1'
+          GOLD_POSITION_KEY: ${{ secrets.GOLD_POSITION_KEY }}
           GOLD_ETORO_PUBLIC_KEY: ${{ secrets.GOLD_ETORO_PUBLIC_KEY }}
           GOLD_ETORO_USER_KEY: ${{ secrets.GOLD_ETORO_USER_KEY }}
           GOLD_DISCORD_CHANNEL: ${{ secrets.GOLD_DISCORD_CHANNEL }}
@@ -78,6 +79,7 @@ jobs:
           PREVIOUS: ${{ needs.first.outputs.previous }}
           GH_TOKEN: ${{ github.token }}
           GOLD_CAPTURE_HEALTH: '1'
+          GOLD_POSITION_KEY: ${{ secrets.GOLD_POSITION_KEY }}
           GOLD_ETORO_PUBLIC_KEY: ${{ secrets.GOLD_ETORO_PUBLIC_KEY }}
           GOLD_ETORO_USER_KEY: ${{ secrets.GOLD_ETORO_USER_KEY }}
           GOLD_DISCORD_CHANNEL: ${{ secrets.GOLD_DISCORD_CHANNEL }}

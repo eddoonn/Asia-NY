@@ -18,6 +18,7 @@ class AlertTests(unittest.TestCase):
         self.j = g.Journal(":memory:")
         self.addCleanup(self.j.db.close)
         self.feed = Mock()
+        self.feed.next_exit.return_value = None
         self.feed.rate.return_value = (100.0, 100.1, self.decision)
         self.d = Mock()
         self.d.send.return_value = "123"

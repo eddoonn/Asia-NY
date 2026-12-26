@@ -5,6 +5,7 @@ import re
 import sys
 
 import gold_demo as demo
+from gold_exits import State
 from gold_health import heartbeat
 from gold_rules import HOUR, MINUTE, hourly_inputs
 from market_calendar import session_windows
@@ -55,6 +56,16 @@ def verify(feed, discord, send_test):
         report(f"Validated {len(bars)} GOLD bars ({interval}).")
     feed.rate()
     report("GOLD bid/ask endpoint reachable. Freshness is enforced for actual entries.")
+    if os.getenv("GOLD_POSITION_KEY"):
+        State(os.environ["GOLD_POSITION_KEY"]).initialize()
+        report("Position checkpoint is readable.")
+        tick = feed.stream.read(seconds=6)
+        feed.stream.close()
+        if tick is None:
+            raise demo.Problem("Could not verify GOLD stream")
+        report(
+            "GOLD WebSocket authentication, subscription and bid/ask snapshot verified."
+        )
     if send_test:
         if os.getenv("GITHUB_RUN_ATTEMPT") != "1":
             raise demo.Problem("A rerun cannot send another test")
@@ -62,11 +73,15 @@ def verify(feed, discord, send_test):
         report("Discord confirmed the labelled delivery test.")
 
 
-def run_part(start, end, feed, discord, sent=False):
-    """No signal replay after a delayed start. No persisted credentials or public fills."""
-    journal = demo.Journal(":memory:")
-    if sent:
-        journal.record(start, "entry", "sent earlier")
+def run_part(start, end, feed, discord, sent=False, store=None):
+    """Resume the encrypted model position across jobs. Never replay a missed entry."""
+    journal = demo.Journal(":memory:", store)
+    journal.restore(start)
+    if journal.lookup(start, "exit"):
+        report("This session has already been settled.")
+        return "done"
+    if sent and not journal.position:
+        raise demo.Problem("Missing encrypted position at handoff")
     admission = demo.now()
     polls = [start + n * MINUTE for n in demo.checks(start)]
     # Only a worker already present before the pricing minute may send a signal.
@@ -82,10 +97,15 @@ def run_part(start, end, feed, discord, sent=False):
             wake = demo.step(t, feed, discord, journal)
         except Exception as exc:
             if any(
-                journal.lookup(start, k) == "unconfirmed" for k in ("entry", "cutoff")
+                journal.lookup(start, k) == "unconfirmed"
+                for k in ("entry", "cutoff", "exit")
             ):
                 raise demo.Problem(
                     "Delivery unconfirmed. Suppressing duplicate."
+                ) from None
+            if journal.position and journal.position.phase != "open":
+                raise demo.Problem(
+                    "Exit checkpoint needs review. Suppressing duplicate."
                 ) from None
             retries += 1
             if retries == 1:
@@ -107,9 +127,9 @@ def run_part(start, end, feed, discord, sent=False):
             if result != "missed earlier post":
                 heartbeat(start, "done")
             return "done"
-        if journal.lookup(start, "cutoff"):
+        if journal.lookup(start, "exit"):
             heartbeat(start, "done")
-            report("Time reminder delivered.")
+            report("Discord confirmed the final simulated result.")
             return "done"
         n = sum(journal.lookup(start, str(p)) == "no signal" for p in polls)
         progressed = n != checked
@@ -127,18 +147,41 @@ def run_part(start, end, feed, discord, sent=False):
             heartbeat(start, "running")
             published = t
         # Bound every wait to this test segment. Escalate a missed cutoff at the end.
-        demo.until(min(wake, end, demo.now() + 15 * MINUTE))
+        delay = min(wake, end, demo.now() + 15 * MINUTE)
+        if delay > demo.now():
+            demo.until(delay)
     if journal.lookup(start, "entry"):
         if end >= start + 10 * HOUR:
-            raise demo.Problem("Check the time reminder. Its delivery window ended.")
+            raise demo.Problem("No verified exit. Check the position and cutoff.")
+        journal.save()
         return "sent"
     return "continue"
 
 
-def forward(mode, feed, discord):
+def forward(mode, feed, discord, store=None):
     current = demo.now()
     start = window(current)
     if start is None:
+        # A delayed launch can still settle an acknowledged position from historical
+        # exit-side candles. A current quote is never a substitute for the cutoff.
+        if store is not None:
+            journal = demo.Journal(":memory:", store)
+            pos = store.load()
+            if (
+                pos
+                and pos.phase == "open"
+                and pos.flat <= current < pos.flat + 6 * HOUR
+            ):
+                journal.position = pos
+                journal.outcome = feed.recover(pos, pos.flat)
+                if not journal.outcome:
+                    raise demo.Problem(
+                        "No recoverable cutoff price. Review the open signal."
+                    )
+                demo.track(current, feed, discord, journal)
+                heartbeat(pos.start, "done")
+                report("Delivered the recovered session result.")
+                return
         report("Outside the scheduled Asia forward-test window.")
         return
     split, last = start + HANDOFF, start + 10 * HOUR + MINUTE
@@ -160,7 +203,10 @@ def forward(mode, feed, discord):
         report(
             "::warning::Late startup. Earlier entries cannot be delivered retroactively."
         )
-    state = run_part(start, end, feed, discord, sent)
+    try:
+        state = run_part(start, end, feed, discord, sent, store)
+    finally:
+        feed.stream.close()
     if end == split and state != "done":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as f:
             print("session=" + start.isoformat(), file=f)
@@ -174,7 +220,7 @@ def main(mode):
     if mode in {"check", "test"}:
         verify(*services(), send_test=mode == "test")
     elif mode in {"first", "second"}:
-        forward(mode, *services())
+        forward(mode, *services(), store=State(os.environ["GOLD_POSITION_KEY"]))
     else:
         raise demo.Problem("Unknown mode")
 

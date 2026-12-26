@@ -12,17 +12,25 @@ This test evaluates the combined Asia GOLD signal against eToro market data. It 
 - The DEMO ENTRY alert shows the side, sampled quote, fixed TP and SL, expiry and cutoff. A manual fill can differ. Ignore expired signals or a setup whose levels have already been crossed. Plan for the 03:00 Chicago cutoff independently. The conditional reminder one minute beforehand is a convenience and cannot tell if you have already closed the trade.
 - To compare the demo with the replay, record Discord arrival time, actual fill, TP and SL, exit time and price. No fill records or prices are published by the workflow.
 
+## How the result is calculated
+
+Only a confirmed DEMO ENTRY starts a simulated trade. The monitor uses the [eToro GOLD rate stream](https://api-portal.etoro.com/core/websocket/notifications/market-data-feeds-rates/instrument-rates) and the alert's fixed entry, target and stop. Long exits use the bid. Short exits use the ask. The first observed touch closes at the posted level. A position still open at 03:00 Chicago closes at the first fresh exit-side quote in that minute. The one-minute reminder is sent only if the signal is still open.
+
+Each DEMO RESULT includes TP HIT, SL HIT or SESSION CLOSE, direction, prices, times, point change and signed R. One R is the absolute distance between the entry and stop. Divide exit minus entry by that distance for a long, or entry minus exit for a short. A target can be worth less or more than 1R. Results describe the signal and exclude account-specific fills, financing, fees and slippage.
+
+The monitor tries to recover missed intervals from one-minute candles on the exit side. A recovered opening gap through a stop uses the worse opening price. When both levels were crossed in a single recovered minute with no known order, the result explicitly assumes the stop came first. Unavailable quotes and sampling gaps are flagged on the result because an earlier touch could have been missed. A delayed run can recover a result for up to six hours after cutoff. Missing cutoff prices trigger a monitoring failure rather than an invented result.
+
 ## How scheduling works
 
 The test can start between 15:45 and 03:00 Chicago time for an eligible session. Staggered launches give delayed runs additional chances to start. An early run exits without waiting for a future session. Only one forward workflow can run at a time. A single job covers each check up through 21:15. The handoff begins at 21:18 and gives the next job about 12 minutes to start for 21:30. A late initial launch can test the remainder directly.
 
-Each job uses its own clock. The second receives only the session time and whether an entry was sent. Rejected and already-closed setups finish early. If a runner starts late, the test rebuilds earlier directional posts using completed candles and skips expired entries. If an alert is unconfirmed after an attempted send, the job fails without retrying the post. Cancellation or runner loss can suppress the cutoff reminder. No permanent cross-run trade ledger is stored.
+Each job uses its own clock. Rejected and already-closed setups finish early. If a runner starts late, the test rebuilds earlier directional posts using completed candles and skips expired entries. A dedicated gold-demo-state branch holds an encrypted position checkpoint. Only the protected workflow reads and updates it. The next job can continue an open signal or recognize one already closed. The checkpoint is marked before sending the result. If delivery is uncertain the job stops and raises a health alert to avoid sending a duplicate. Cancellation or runner loss can suppress the cutoff reminder.
 
 GitHub can delay or drop a scheduled run. Public repositories with no activity for 60 days may have scheduled workflows disabled. Check the run summary for late launches, missing quotes or delivery failures. A successful endpoint test verifies connectivity only. It cannot prove future scheduling, mobile notification delivery or fills. The test is intended for demo evaluation.
 
 ## Controls
 
-- The gold-demo-test environment is restricted to the master branch. Its four secret names are GOLD_ETORO_PUBLIC_KEY, GOLD_ETORO_USER_KEY, GOLD_DISCORD_WEBHOOK and GOLD_DISCORD_CHANNEL. Use a market-data-only key if available. Never paste values in a repo file or workflow input.
+- The gold-demo-test environment is restricted to the master branch. It holds GOLD_ETORO_PUBLIC_KEY, GOLD_ETORO_USER_KEY, GOLD_DISCORD_WEBHOOK, GOLD_DISCORD_CHANNEL and GOLD_POSITION_KEY. The last key protects the checkpoint. Keep it when updating the workflow. Rotating it requires migrating the checkpoint first. Use a market-data-only key if available. Never paste values in a repo file or workflow input.
 - The repository variable GOLD_DEMO_ENABLED must equal true to admit scheduled runs and the manual forward option. The default manual check reads data and verifies the destination without sending anything. The test option sends a labelled Discord test on a new dispatch.
 - To pause, set GOLD_DEMO_ENABLED to false and cancel any active or queued forward runs. To resume, set it to true. If needed, dispatch forward once within the test window. Keep other versions of the GOLD notifier paused while this test is active.
 - To revert to Windows, first pause and cancel the hosted runs. Re-enable and start the AsiaGoldCombinedDemo task on the original PC. The older AsiaGrabNotify15m task and discord-daily-signal workflow represent a different strategy.
