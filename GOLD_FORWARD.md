@@ -27,6 +27,17 @@ GitHub can delay or drop a scheduled run. Public repositories with no activity f
 - To pause, set GOLD_DEMO_ENABLED to false and cancel any active or queued forward runs. To resume, set it to true. If needed, dispatch forward once within the test window. Keep other versions of the GOLD notifier paused while this test is active.
 - To revert to Windows, first pause and cancel the hosted runs. Re-enable and start the AsiaGoldCombinedDemo task on the original PC. The older AsiaGrabNotify15m task and discord-daily-signal workflow represent a different strategy.
 
+## Health alerts and inactivity
+
+[Monitor health](https://github.com/eddoonn/Asia-NY/actions/workflows/gold-health.yml) and [weekly reports](https://github.com/eddoonn/Asia-NY/actions/workflows/gold-report.yml) run in this repository. There is no PC dependency.
+
+- A completed failure, timeout or cancellation of a running test triggers a separate Discord warning with a link to the run. A pending duplicate that GitHub replaces before it starts is ignored. Failure notifications use the existing Discord channel without eToro credentials.
+- The forward test records public GitHub commit statuses for its session date, progress and completion. No price, side, order or Discord identifier is included. A valid no-trade decision can finish monitoring early. A log of scheduled launches alone does not count as coverage.
+- A separate audit is scheduled twice an hour during the session and daily at 10:17 Chicago time. It checks the current and preceding two Chicago dates from GOLD_HEALTH_SINCE, using the market calendar. It looks for no first check by 18:30, a gap over 45 minutes or missing completion by 03:15. One coverage warning per session is recorded after Discord confirmation. The next successful audit can identify an earlier gap even if monitoring resumed.
+- A scheduled [weekly report](GOLD_HEALTH.md) records real Actions and coverage counts on master. Monday publication has a Thursday fallback. A second run in the same ISO week leaves the report unchanged. The audit also warns after 35 days without a master commit. These updates reduce [GitHub's 60-day inactivity risk](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
+- Scheduled jobs may be delayed or dropped. If all Actions schedules stop, neither the watchdog nor the weekly report can run. If Discord or its webhook fails, check the Actions logs. The monitor health workflow contains a manual test option that posts a clearly marked health check.
+- Setting GOLD_DEMO_ENABLED to false deliberately pauses coverage warnings. When resuming after a long pause, set GOLD_HEALTH_SINCE to the new UTC start in ISO format before enabling. Check that all three workflows are enabled.
+
 ## Development
 
 The CI workflow tests synthetic summer and winter sessions, handoff boundaries, fresh quotes, duplicate suppression, timeouts, channel checks and stale signals without any secrets. The live jobs install packages from the hash-locked Linux Python 3.11 requirements file. The compile command for updating that lock appears in its header. Check calendar closures before extending testing into a new year.

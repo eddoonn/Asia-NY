@@ -5,6 +5,7 @@ import re
 import sys
 
 import gold_demo as demo
+from gold_health import heartbeat
 from gold_rules import HOUR, MINUTE, hourly_inputs
 from market_calendar import session_windows
 
@@ -74,6 +75,7 @@ def run_part(start, end, feed, discord, sent=False):
         if admission >= poll + MINUTE:
             journal.record(start, str(poll), "missed")
     checked = 0
+    published = None
     retries = 0
     while (t := demo.now()) < end:
         try:
@@ -102,19 +104,30 @@ def run_part(start, end, feed, discord, sent=False):
                     "No fresh quote inside the pricing window. Signal skipped."
                 )
             report("First directional event resolved without an eligible demo entry.")
+            if result != "missed earlier post":
+                heartbeat(start, "done")
             return "done"
         if journal.lookup(start, "cutoff"):
+            heartbeat(start, "done")
             report("Time reminder delivered.")
             return "done"
         n = sum(journal.lookup(start, str(p)) == "no signal" for p in polls)
+        progressed = n != checked
         if n != checked:
             checked = n
             print("Completed scheduled checks:", n, flush=True)
         if wake > start + 10 * HOUR and not result:
+            if checked:
+                heartbeat(start, "done")
             report("No further checks this session.")
             return "done"
+        if (progressed or result) and (
+            published is None or t - published >= 14 * MINUTE
+        ):
+            heartbeat(start, "running")
+            published = t
         # Bound every wait to this test segment. Escalate a missed cutoff at the end.
-        demo.until(min(wake, end))
+        demo.until(min(wake, end, demo.now() + 15 * MINUTE))
     if journal.lookup(start, "entry"):
         if end >= start + 10 * HOUR:
             raise demo.Problem("Check the time reminder. Its delivery window ended.")

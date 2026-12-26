@@ -26,6 +26,7 @@ class ForwardTests(unittest.TestCase):
         self.enterContext(patch.object(g, "until", side_effect=self.wait))
         self.snap = self.enterContext(patch.object(g, "snapshot", return_value=None))
         self.enterContext(patch.object(f, "report"))
+        self.pulse = self.enterContext(patch.object(f, "heartbeat"))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.output = Path(folder) / "outputs"
         self.enterContext(patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output)}))
@@ -49,6 +50,8 @@ class ForwardTests(unittest.TestCase):
         self.assertIn("DEMO ENTRY", self.client.send.call_args_list[0].args[0])
         self.assertIn("time exit", self.client.send.call_args_list[1].args[0])
         self.assertEqual(self.t, self.start + 599 * g.MINUTE)
+        self.assertEqual(self.pulse.call_args.args, (self.start, "done"))
+        self.assertGreater(self.pulse.call_count, 25)
 
     def test_all_checks_covered_once_across_handoff_and_dst(self):
         for s in ["2026-12-17 23:00Z", "2026-07-09 22:00Z"]:
@@ -66,6 +69,13 @@ class ForwardTests(unittest.TestCase):
                 [start + n * g.MINUTE for n in g.checks(start)],
             )
             self.client.send.assert_not_called()
+            self.pulse.assert_called_with(start, "done")
+
+    def test_closed_first_check_counts_as_healthy_no_trade(self):
+        self.snap.return_value = (75, self.q._replace(status="CLOSED"))
+        f.forward("first", self.feed, self.client)
+        self.client.send.assert_not_called()
+        self.pulse.assert_called_once_with(self.start, "done")
 
     def test_late_job_does_not_replay_alert(self):
         self.t = self.start + 76 * g.MINUTE + g.SEC

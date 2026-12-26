@@ -1,0 +1,64 @@
+name: GOLD monitor health
+on:
+  workflow_run:
+    workflows: ['GOLD demo forward test', 'GOLD weekly health report']
+    types: [completed]
+    branches: [master]
+  schedule:
+    # Separate from the forward test. Also check after the session and on weekends.
+    - cron: '11,41 18-23 * * 0-4'
+      timezone: America/Chicago
+    - cron: '11,41 0-3 * * 1-5'
+      timezone: America/Chicago
+    - cron: '17 10 * * *'
+      timezone: America/Chicago
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Audit live coverage, or send one labelled health test
+        default: audit
+        required: true
+        options: [audit, test]
+
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+
+jobs:
+  health:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.head_repository.full_name == github.repository &&
+          !contains(fromJSON('["success","neutral","skipped"]'), github.event.workflow_run.conclusion)))
+    concurrency:
+      group: gold-health-${{ github.event.workflow_run.id || 'audit' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment: gold-demo-test
+    steps:
+      # A workflow_run event must only execute trusted code from master.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: github.event_name != 'workflow_run'
+        with:
+          python-version: '3.11'
+      - name: Install calendar dependencies for coverage audit
+        if: github.event_name != 'workflow_run' && inputs.mode != 'test'
+        run: python -m pip install --require-hashes --only-binary=':all:' -r gold-requirements.txt
+      - name: Check health and notify Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ github.event_name == 'workflow_run' && 'failure' || inputs.mode == 'test' && 'test' || 'audit' }}
+          GOLD_ENABLED: ${{ vars.GOLD_DEMO_ENABLED }}
+          COVERAGE_SINCE: ${{ vars.GOLD_HEALTH_SINCE }}
+          GOLD_DISCORD_CHANNEL: ${{ secrets.GOLD_DISCORD_CHANNEL }}
+          GOLD_DISCORD_WEBHOOK: ${{ secrets.GOLD_DISCORD_WEBHOOK }}
+        run: python3 -u gold_health.py "$MODE"
+

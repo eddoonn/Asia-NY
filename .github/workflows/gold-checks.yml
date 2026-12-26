@@ -3,7 +3,7 @@ on:
   pull_request:
     paths: ['gold_*.py', 'test_gold_*.py', 'gold-requirements.*', 'strategy.py', 'market_calendar.py', '.github/workflows/gold-*.yml']
   push:
-    branches: [master, deploy/gold-demo-forward]
+    branches: [master, deploy/gold-demo-forward, deploy/gold-health]
     paths: ['gold_*.py', 'test_gold_*.py', 'gold-requirements.*', 'strategy.py', 'market_calendar.py', '.github/workflows/gold-*.yml']
 permissions:
   contents: read
@@ -20,10 +20,10 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install --only-binary=':all:' --require-hashes -r gold-requirements.txt
       - run: python -m pip install ruff==0.16.1 mypy==2.5.0 pip-audit==2.10.1
-      - run: ruff check --select E9,F,I gold_rules.py gold_demo.py gold_forward.py test_gold_demo.py test_gold_forward.py
-      - run: ruff format --check gold_rules.py gold_demo.py gold_forward.py test_gold_demo.py test_gold_forward.py
-      - run: mypy --ignore-missing-imports --follow-imports=silent gold_rules.py gold_demo.py gold_forward.py
-      - run: python -m compileall -q gold_rules.py gold_demo.py gold_forward.py
-      - run: python -m unittest test_gold_demo test_gold_forward
+      - run: ruff check --select E9,F,I gold_rules.py gold_demo.py gold_forward.py gold_health.py test_gold_demo.py test_gold_forward.py test_gold_health.py
+      - run: ruff format --check gold_rules.py gold_demo.py gold_forward.py gold_health.py test_gold_demo.py test_gold_forward.py test_gold_health.py
+      - run: mypy --ignore-missing-imports --follow-imports=silent gold_rules.py gold_demo.py gold_forward.py gold_health.py
+      - run: python -m compileall -q gold_rules.py gold_demo.py gold_forward.py gold_health.py
+      - run: python -m unittest test_gold_demo test_gold_forward test_gold_health
       - run: pip-audit --require-hashes --disable-pip -r gold-requirements.txt
 

@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 # Overlapping runs of the live test must never price the same check.
 concurrency:
@@ -49,6 +50,8 @@ jobs:
         id: phase
         env:
           MODE: ${{ inputs.mode == 'test' && 'test' || inputs.mode == 'check' && 'check' || 'first' }}
+          GH_TOKEN: ${{ github.token }}
+          GOLD_CAPTURE_HEALTH: '1'
           GOLD_ETORO_PUBLIC_KEY: ${{ secrets.GOLD_ETORO_PUBLIC_KEY }}
           GOLD_ETORO_USER_KEY: ${{ secrets.GOLD_ETORO_USER_KEY }}
           GOLD_DISCORD_CHANNEL: ${{ secrets.GOLD_DISCORD_CHANNEL }}
@@ -73,6 +76,8 @@ jobs:
         env:
           SESSION: ${{ needs.first.outputs.session }}
           PREVIOUS: ${{ needs.first.outputs.previous }}
+          GH_TOKEN: ${{ github.token }}
+          GOLD_CAPTURE_HEALTH: '1'
           GOLD_ETORO_PUBLIC_KEY: ${{ secrets.GOLD_ETORO_PUBLIC_KEY }}
           GOLD_ETORO_USER_KEY: ${{ secrets.GOLD_ETORO_USER_KEY }}
           GOLD_DISCORD_CHANNEL: ${{ secrets.GOLD_DISCORD_CHANNEL }}
