@@ -149,13 +149,25 @@ class State:
         self.cipher = AESGCM(base64.urlsafe_b64decode(key))
         self.sha = None
 
-    def load(self):
+    def _read(self):
         reply = api(FILE + "?ref=" + BRANCH)
-        self.sha = reply["sha"]
+        # The Contents endpoint can transcode binary files. Read the immutable
+        # Git blob when needed, and keep new checkpoint files ASCII-only.
         data = base64.b64decode(reply["content"])
+        if not data.startswith(b"gold-v1:") and data != b"empty\n":
+            blob = api("git/blobs/" + reply["sha"])
+            data = base64.b64decode(blob["content"])
+        return reply["sha"], data
+
+    def load(self):
+        self.sha, data = self._read()
         self.initial = data == b"empty\n"
         if self.initial:
             return None
+        if data.startswith(b"gold-v1:"):
+            data = base64.b64decode(data[8:], validate=True)
+        else:
+            self.initial = True
         raw = json.loads(self.cipher.decrypt(data[:12], data[12:], AD))
         if raw is None:
             return None
@@ -180,6 +192,7 @@ class State:
         data = nonce + self.cipher.encrypt(
             nonce, json.dumps(payload_data, default=str).encode(), AD
         )
+        data = b"gold-v1:" + base64.b64encode(data)
         payload = {
             "branch": BRANCH,
             "sha": self.sha,
@@ -196,9 +209,9 @@ class State:
                 if attempt == 2:
                     raise
                 time.sleep(1)
-                latest = api(FILE + "?ref=" + BRANCH)
-                if base64.b64decode(latest["content"]) == data:
-                    self.sha = latest["sha"]
+                sha, latest = self._read()
+                if latest == data:
+                    self.sha = sha
                     return
-                if latest["sha"] != self.sha:
+                if sha != self.sha:
                     raise RuntimeError("Tracking state changed") from None

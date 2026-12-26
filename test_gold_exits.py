@@ -201,7 +201,19 @@ class ExitTests(unittest.TestCase):
             self.assertIsNone(db.load())
             db.save(self.p)
             self.assertEqual(State(key).load(), self.p)
-            self.assertNotIn(b'"price"', base64.b64decode(raw["content"]))
+            checkpoint = base64.b64decode(raw["content"])
+            self.assertTrue(checkpoint.isascii() and checkpoint.startswith(b"gold-v1:"))
+            self.assertNotIn(b'"price"', checkpoint)
+            # A text conversion in the file endpoint must not affect the Git blob.
+            original = base64.b64decode(checkpoint[8:])
+            with patch(
+                "gold_exits.api",
+                side_effect=[
+                    {"sha": "original", "content": base64.b64encode(b"transcoded")},
+                    {"content": base64.b64encode(original)},
+                ],
+            ):
+                self.assertEqual(State(key).load(), self.p)
 
     def test_no_position_without_confirmed_entry(self):
         self.send.send.side_effect = TimeoutError()
