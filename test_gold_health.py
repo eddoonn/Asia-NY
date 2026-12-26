@@ -143,7 +143,9 @@ class HealthTests(unittest.TestCase):
     def test_publication_failure_does_not_stop_pricing(self):
         with patch.dict(os.environ, {"GOLD_CAPTURE_HEALTH": "1"}):
             self.api.side_effect = TimeoutError()
-            h.heartbeat(self.s, "running")
+            with patch("builtins.print") as warning:
+                h.heartbeat(self.s, "running")
+                self.assertIn("Heartbeat publication failed", warning.call_args.args[0])
             self.api.assert_called_once()
             self.post.assert_not_called()
 
