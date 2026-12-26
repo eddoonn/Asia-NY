@@ -1,0 +1,132 @@
+"""Simulate the forward-test clock and both hosted jobs. No network access."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pandas as pd
+
+import gold_demo as g
+import gold_forward as f
+from gold_rules import Quote
+
+
+class ForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.start = pd.Timestamp("2026-12-17 23:00Z")
+        self.t = self.start - f.LEAD
+        self.client = Mock()
+        self.client.send.return_value = "id"
+        self.feed = Mock()
+        self.feed.rate.side_effect = lambda: (100.0, 100.25, self.t)
+        self.q = Quote("long", 1, 100.0, 98.0, 103.0, "ENTRY")
+        self.enterContext(patch.object(g, "now", side_effect=lambda: self.t))
+        self.enterContext(patch.object(g, "until", side_effect=self.wait))
+        self.snap = self.enterContext(patch.object(g, "snapshot", return_value=None))
+        self.enterContext(patch.object(f, "report"))
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.output = Path(folder) / "outputs"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output)}))
+
+    def wait(self, t):
+        self.assertGreaterEqual(t, self.t)
+        self.t = t
+
+    def test_full_evening_and_cutoff(self):
+        self.snap.return_value = (75, self.q)
+        f.forward("first", self.feed, self.client)
+        values = dict(i.split("=", 1) for i in self.output.read_text().splitlines())
+        self.assertEqual(values, dict(previous="sent", session=self.start.isoformat()))
+        self.assertEqual(self.t, self.start + f.HANDOFF)
+        self.t += g.MINUTE
+        with patch.dict(
+            os.environ, {"SESSION": values["session"], "PREVIOUS": values["previous"]}
+        ):
+            f.forward("second", self.feed, self.client)
+        self.assertEqual(self.client.send.call_count, 2)
+        self.assertIn("DEMO ENTRY", self.client.send.call_args_list[0].args[0])
+        self.assertIn("time exit", self.client.send.call_args_list[1].args[0])
+        self.assertEqual(self.t, self.start + 599 * g.MINUTE)
+
+    def test_all_checks_covered_once_across_handoff_and_dst(self):
+        for s in ["2026-12-17 23:00Z", "2026-07-09 22:00Z"]:
+            start = pd.Timestamp(s)
+            self.snap.reset_mock()
+            self.t = start - f.LEAD
+            f.forward("first", self.feed, self.client)
+            self.t += g.MINUTE
+            with patch.dict(
+                os.environ, {"SESSION": start.isoformat(), "PREVIOUS": "continue"}
+            ):
+                f.forward("second", self.feed, self.client)
+            self.assertEqual(
+                [call.args[-1] for call in self.snap.call_args_list],
+                [start + n * g.MINUTE for n in g.checks(start)],
+            )
+            self.client.send.assert_not_called()
+
+    def test_late_job_does_not_replay_alert(self):
+        self.t = self.start + 76 * g.MINUTE + g.SEC
+        self.snap.return_value = (75, self.q)
+        f.forward("first", self.feed, self.client)
+        self.client.send.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_second_half_launch_and_no_duplicate(self):
+        self.t = self.start + 300 * g.MINUTE
+        self.snap.return_value = (300, self.q)
+        f.forward("first", self.feed, self.client)
+        f.forward("first", self.feed, self.client)
+        self.assertEqual(self.client.send.call_count, 2)
+        self.assertFalse(self.output.exists())
+
+    def test_ambiguous_timeout_stops(self):
+        self.snap.return_value = (75, self.q)
+        self.client.send.side_effect = TimeoutError()
+        with self.assertRaises(g.Problem):
+            f.forward("first", self.feed, self.client)
+        self.client.send.assert_called_once()
+
+    def test_weekend_and_limits(self):
+        self.assertIsNone(f.window(pd.Timestamp("2026-12-26 02:00Z")))
+        self.assertIsNone(f.window(self.start - f.LEAD - g.SEC))
+        self.assertEqual(f.window(self.start - f.LEAD), self.start)
+        self.assertIsNone(f.window(self.start + 600 * g.MINUTE))
+        with self.assertRaises(g.Problem):
+            f.forward("second", self.feed, self.client)
+
+    def test_protected_ref_and_test_retry(self):
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/no"}):
+            with self.assertRaises(g.Problem):
+                f.main("test")
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}),
+            patch.object(f, "hourly_inputs"),
+        ):
+            self.feed.history.return_value = []
+            with self.assertRaises(g.Problem):
+                f.verify(self.feed, self.client, True)
+            self.client.send.assert_not_called()
+
+    def test_synthetic_completed_bars(self):
+        # A single upside sweep leaves a fresh short inside the levels.
+        seed = pd.DataFrame(
+            [[100.0, 101.0, 99.0, 100.0]] * 128,
+            index=pd.date_range(end=self.start - 2 * g.HOUR, periods=128, freq="15min"),
+            columns=g.OHLC,
+        )
+        recent = pd.DataFrame(
+            [[100.0, 101.0, 99.0, 100.0]] * 75,
+            index=pd.date_range(self.start, periods=75, freq="min"),
+            columns=g.OHLC,
+        )
+        recent.iloc[60:] = [103.0, 103.3, 102.9, 103.1]
+        n, q = g.first_post(seed, recent, self.start, self.start + 75 * g.MINUTE)
+        self.assertEqual((n, q.status, q.side), (75, "ENTRY", "short"))
+        self.assertIsInstance(g.qualify(q, n, 103.0, 103.1), g.Entry)
+
+
+if __name__ == "__main__":
+    unittest.main()

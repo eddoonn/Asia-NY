@@ -1,0 +1,29 @@
+name: GOLD demo checks
+on:
+  pull_request:
+    paths: ['gold_*.py', 'test_gold_*.py', 'gold-requirements.*', 'strategy.py', 'market_calendar.py', '.github/workflows/gold-*.yml']
+  push:
+    branches: [master, deploy/gold-demo-forward]
+    paths: ['gold_*.py', 'test_gold_*.py', 'gold-requirements.*', 'strategy.py', 'market_calendar.py', '.github/workflows/gold-*.yml']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --only-binary=':all:' --require-hashes -r gold-requirements.txt
+      - run: python -m pip install ruff==0.16.1 mypy==2.5.0 pip-audit==2.10.1
+      - run: ruff check --select E9,F,I gold_rules.py gold_demo.py gold_forward.py test_gold_demo.py test_gold_forward.py
+      - run: ruff format --check gold_rules.py gold_demo.py gold_forward.py test_gold_demo.py test_gold_forward.py
+      - run: mypy --ignore-missing-imports --follow-imports=silent gold_rules.py gold_demo.py gold_forward.py
+      - run: python -m compileall -q gold_rules.py gold_demo.py gold_forward.py
+      - run: python -m unittest test_gold_demo test_gold_forward
+      - run: pip-audit --require-hashes --disable-pip -r gold-requirements.txt
+
