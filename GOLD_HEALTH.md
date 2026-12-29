@@ -1,13 +1,13 @@
 # GOLD demo monitoring report
 
-Week 2026-W52 · Updated 2026-12-26 12:41 UTC
+Week 2026-W53 · Updated 2026-12-29 00:15 UTC
 
 | Last seven days | Count |
 | --- | ---: |
-| Scheduled launches | 0 |
-| Manual launches | 3 |
-| Successful runs | 3 |
-| Failed or timed out | 0 |
+| Scheduled launches | 4 |
+| Manual launches | 5 |
+| Successful runs | 8 |
+| Failed or timed out | 1 |
 | Cancelled, including superseded starts | 0 |
 | Still pending or running | 0 |
 | Sessions reporting progress | 0 |
