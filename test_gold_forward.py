@@ -127,6 +127,61 @@ class ForwardTests(unittest.TestCase):
         with self.assertRaises(g.Problem):
             f.forward("second", self.feed, self.client)
 
+    def test_early_arrivals_reach_first_poll_on_both_incident_nights(self):
+        for actual, hours, opening in [
+            ("2026-12-27 20:57:38Z", 2, "2026-12-27 23:00Z"),
+            ("2026-12-28 17:56:26Z", 4, "2026-12-28 23:00Z"),
+        ]:
+            with self.subTest(actual=actual):
+                self.t = pd.Timestamp(actual)
+                start = pd.Timestamp(opening)
+                self.assertIsNone(f.window(self.t))
+                self.assertEqual(f.start_timer(self.t), f"gold-start-{hours}h")
+                self.t += hours * g.HOUR
+                self.assertEqual(f.window(self.t), start)
+                self.snap.reset_mock()
+                self.pulse.reset_mock()
+                self.snap.return_value = (75, self.q._replace(status="CLOSED"))
+                f.forward("first", self.feed, self.client)
+                self.assertEqual(self.snap.call_args.args[-1], start + 75 * g.MINUTE)
+                self.assertEqual(self.t, start + 75 * g.MINUTE + 2 * g.SEC)
+                self.pulse.assert_called_once_with(start, "done")
+                self.client.send.assert_not_called()
+
+    def test_start_timer_boundaries_and_summer_time(self):
+        for start in (self.start, pd.Timestamp("2026-07-09 22:00Z")):
+            earliest = start - f.LEAD
+            for mins, timer in [
+                (-241, ""),
+                (-240, "gold-start-4h"),
+                (-121, "gold-start-4h"),
+                (-120, "gold-start-2h"),
+                (-1, "gold-start-2h"),
+                (0, ""),
+                (150, ""),
+            ]:
+                self.assertEqual(f.start_timer(earliest + mins * g.MINUTE), timer)
+        for stamp in ("2026-12-24 19:00Z", "2026-12-26 20:00Z", "2026-12-31 19:00Z"):
+            self.assertEqual(f.start_timer(pd.Timestamp(stamp)), "")
+
+    def test_plan_does_not_access_monitor_or_delay_manual_runs(self):
+        self.t = pd.Timestamp("2026-12-28 17:56Z")
+        for event, expected in [
+            ("schedule", "gold-start-4h"),
+            ("workflow_dispatch", ""),
+        ]:
+            self.output.write_text("")
+            with (
+                patch.dict(
+                    os.environ,
+                    {"GITHUB_REF": "refs/heads/master", "GITHUB_EVENT_NAME": event},
+                ),
+                patch.object(f, "services") as services,
+            ):
+                f.main("plan")
+                services.assert_not_called()
+            self.assertEqual(self.output.read_text().strip(), "timer=" + expected)
+
     def test_protected_ref_and_test_retry(self):
         with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/no"}):
             with self.assertRaises(g.Problem):

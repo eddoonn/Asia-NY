@@ -22,7 +22,17 @@ The monitor tries to recover missed intervals from one-minute candles on the exi
 
 ## How scheduling works
 
-The test can start between 15:45 and 03:00 Chicago time for an eligible session. Staggered launches give delayed runs additional chances to start. An early run exits without waiting for a future session. Only one forward workflow can run at a time. A single job covers each check up through 21:15. The handoff begins at 21:18 and gives the next job about 12 minutes to start for 21:30. A late initial launch can test the remainder directly.
+The price monitor can start between 15:45 and 03:00 Chicago time for an eligible session. A scheduled run that reaches the planner earlier on the same day can now use a [GitHub environment wait timer](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#wait-timer) before the monitor starts. An additional launch is requested at 12:47 Chicago time. Only one forward workflow can run at a time.
+
+| Planner arrival in Chicago | Action on a session day |
+| --- | --- |
+| 11:45 up to 13:45 | Use `gold-start-4h` with a 240-minute wait |
+| 13:45 up to 15:45 | Use `gold-start-2h` with a 120-minute wait |
+| All other times, holidays and manual dispatches | Skip the timer and apply the ordinary session and recovery checks |
+
+The planner reads the Chicago exchange calendar. The timer job has no token permissions and waits for GitHub to release it before a runner starts. Both timer environments must stay restricted to the `master` branch with no secrets, no required reviewers and the exact wait times above. Leave the separate `gold-demo-test` environment unchanged. A waiting or successful timer is not a price check. Look for the dated GOLD coverage status after 18:15 Chicago time. A valid no-trade decision can finish the session immediately.
+
+The monitor rechecks the actual time after release. The first monitor job covers each check up through 21:15. The handoff begins at 21:18 and gives the next job about 12 minutes to start for 21:30. A late initial launch can test the remainder directly. To undo the timer change, revert the scheduling commit before removing either environment. Cancel any queued or waiting runs of the old version before deleting the environments.
 
 Each job uses its own clock. Rejected and already-closed setups finish early. If a runner starts late, the test rebuilds earlier directional posts using completed candles and skips expired entries. A dedicated gold-demo-state branch holds an encrypted position checkpoint. Only the protected workflow reads and updates it. The next job can continue an open signal or recognize one already closed. The checkpoint is marked before sending the result. If delivery is uncertain the job stops and raises a health alert to avoid sending a duplicate. Cancellation or runner loss can suppress the cutoff reminder.
 
