@@ -8,7 +8,7 @@ import gold_demo as demo
 from gold_exits import State
 from gold_health import heartbeat
 from gold_rules import HOUR, MINUTE, hourly_inputs
-from market_calendar import session_windows
+from market_calendar import CT, session_open_on, session_windows
 
 # Split in the 21:15–21:30 Chicago gap, after the 21:16 quote deadline.
 HANDOFF = 258 * MINUTE
@@ -38,6 +38,18 @@ def window(t):
         if start - LEAD <= t < end - 2 * HOUR:
             return start
     return None
+
+
+def start_timer(t):
+    """Choose the shortest GitHub wait that lands in today's admission window."""
+    slot = session_open_on(t.tz_convert(CT).date())
+    if slot is not None:
+        remaining = slot[0] - LEAD - t
+        if 0 * MINUTE < remaining <= 2 * HOUR:
+            return "gold-start-2h"
+        if 2 * HOUR < remaining <= 4 * HOUR:
+            return "gold-start-4h"
+    return ""
 
 
 def report(text):
@@ -217,7 +229,13 @@ def forward(mode, feed, discord, store=None):
 def main(mode):
     if os.getenv("GITHUB_REF") != "refs/heads/master":
         raise demo.Problem("Only the default branch can run this integration test")
-    if mode in {"check", "test"}:
+    if mode == "plan":
+        scheduled = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+        timer = start_timer(demo.now()) if scheduled else ""
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as f:
+            print("timer=" + timer, file=f)
+        report(f"Early launch. Using {timer}." if timer else "No start timer needed.")
+    elif mode in {"check", "test"}:
         verify(*services(), send_test=mode == "test")
     elif mode in {"first", "second"}:
         forward(mode, *services(), store=State(os.environ["GOLD_POSITION_KEY"]))
