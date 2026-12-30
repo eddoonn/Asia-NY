@@ -122,6 +122,59 @@ class HealthTests(unittest.TestCase):
         )
         self.assertEqual(self.post.call_count, 3)
 
+    def test_quote_failure_then_audit_one_notice_even_after_45_minutes(self):
+        context = "GOLD coverage 2026-12-17"
+        checks = [(self.s + n * h.MIN, "running") for n in range(75, 361, 15)]
+        missed = self.s + 376 * h.MIN
+        checks.append((missed, h.QUOTE_MISSED))
+        seen = {context: checks}
+        run = {
+            "name": "GOLD demo forward test",
+            "id": 1234,
+            "head_branch": "master",
+            "head_repository": {"full_name": h.REPO},
+            "conclusion": "failure",
+        }
+        with patch.object(h, "recent_statuses", return_value=seen):
+            h.failure({"workflow_run": run})
+            notice = self.post.call_args.args[0]
+            self.assertIn("No DEMO ENTRY", notice)
+            self.assertIn("/actions/runs/1234", notice)
+            payload = self.api.call_args.args[1]
+            self.assertEqual(payload["description"], "quote-2026-12-17")
+            seen[payload["context"]] = [(missed, payload["description"])]
+            h.audit(missed + 62 * h.MIN)
+            h.audit(self.s + 630 * h.MIN)
+            self.post.assert_called_once()
+
+    def test_audit_recovers_unreported_quote_failure(self):
+        missed = self.s + 76 * h.MIN
+        seen = {"GOLD coverage 2026-12-17": [(missed, h.QUOTE_MISSED)]}
+        with patch.object(h, "recent_statuses", return_value=seen):
+            h.audit(missed + 50 * h.MIN)
+        self.post.assert_called_once()
+        self.assertIn("No fresh GOLD quote", self.post.call_args.args[0])
+
+    def test_failure_cannot_inherit_a_different_runs_missed_quote(self):
+        status = {
+            "creator": {"login": "github-actions[bot]"},
+            "created_at": self.t.isoformat(),
+            "context": "GOLD coverage 2026-12-17",
+            "description": h.QUOTE_MISSED,
+            "target_url": h.WEB + "/actions/runs/4321",
+        }
+        notice = dict(
+            status, context="GOLD health notice", description="quote-2026-12-17"
+        )
+        with patch.object(h, "runs", return_value=[]):
+            self.api.side_effect = [[], [status, notice]]
+            filtered = h.recent_statuses(
+                self.t, coverage_url=h.WEB + "/actions/runs/1234"
+            )
+        self.assertEqual(
+            filtered, {"GOLD health notice": [(self.t, "quote-2026-12-17")]}
+        )
+
     def test_weekly_idempotence(self):
         old = {"sha": "aaa", "content": base64.b64encode(b"Week 2026-W01").decode()}
         self.api.side_effect = [old, {"state": "active"}, None]
