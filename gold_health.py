@@ -22,6 +22,7 @@ FLOW = "actions/workflows/gold-forward.yml"
 REPORT = "GOLD_HEALTH.md"
 MIN = timedelta(minutes=1)
 DAY = timedelta(days=1)
+QUOTE_MISSED = "quote unavailable"
 
 
 def utc():
@@ -128,7 +129,7 @@ def coverage(start, now, points):
         (stamp, state)
         for stamp, state in points
         if start + 75 * MIN <= stamp <= start + 615 * MIN
-        and state in ("running", "done")
+        and state in ("running", "done", QUOTE_MISSED)
     )
     if now < start + 90 * MIN:
         return None
@@ -140,7 +141,7 @@ def coverage(start, now, points):
     for stamp, state in points:
         if stamp - previous > 45 * MIN:
             return "There was a gap of more than 45 minutes between monitoring updates."
-        if state == "done":
+        if state in ("done", QUOTE_MISSED):
             return None
         previous = stamp
     if now >= start + 615 * MIN:
@@ -157,7 +158,7 @@ def runs(since):
     ]
 
 
-def recent_statuses(now, days=3):
+def recent_statuses(now, days=3, coverage_url=None):
     # Workers may still be running at a previous commit when master advances.
     since = now - days * DAY
     shas = {os.environ["GITHUB_SHA"]}
@@ -175,6 +176,14 @@ def recent_statuses(now, days=3):
             items = api(f"commits/{sha}/statuses?per_page=100&page={page}")
             for status in items:
                 if (status.get("creator") or {}).get("login") != "github-actions[bot]":
+                    continue
+                # A failure belongs only to its own run. Keep notices from all
+                # commits so a coverage audit and a delayed failure can deduplicate.
+                if (
+                    coverage_url
+                    and status["context"].startswith("GOLD coverage ")
+                    and status.get("target_url") != coverage_url
+                ):
                     continue
                 stamp = parse(status["created_at"])
                 if stamp >= since:
@@ -198,6 +207,16 @@ def notify(key, text, seen, link=RUNS):
         + ">"
     )
     record("GOLD health notice", key)
+
+
+def quote_notice(day, seen, link=RUNS):
+    notify(
+        "quote-" + day,
+        f"Session opened {day} in Chicago. No fresh GOLD quote arrived within "
+        "20 seconds. No DEMO ENTRY was sent. Monitoring ended for this session.",
+        seen,
+        link,
+    )
 
 
 def failure(event):
@@ -226,6 +245,18 @@ def failure(event):
         "timed_out": "timed out",
     }.get(run["conclusion"], "stopped unexpectedly")
     if os.getenv("GITHUB_RUN_ATTEMPT", "1") == "1":
+        if kind == "Forward test" and run["conclusion"] == "failure":
+            link = f"{WEB}/actions/runs/{rid}"
+            try:
+                seen = recent_statuses(utc(), coverage_url=link)
+            except Exception:
+                # A status API outage must never silence the original failure alert.
+                seen = {}
+            for context, checks in seen.items():
+                day = re.fullmatch(r"GOLD coverage (\d{4}-\d{2}-\d{2})", context)
+                if day and any(phase == QUOTE_MISSED for _, phase in checks):
+                    quote_notice(day[1], seen, link)
+                    return
         discord(
             f"**GOLD demo monitor · warning**\n{kind} {reason}. Check the run before relying on new signals.\n<{WEB}/actions/runs/{rid}>"
         )
@@ -253,7 +284,11 @@ def audit(now):
         return
     since = parse(os.environ["COVERAGE_SINCE"])
     for day, start in sessions(since, now):
-        issue = coverage(start, now, seen.get("GOLD coverage " + day, []))
+        points = seen.get("GOLD coverage " + day, [])
+        # Allow the immediate failure handler time to post and record its notice.
+        if any(phase == QUOTE_MISSED and now - t >= 10 * MIN for t, phase in points):
+            quote_notice(day, seen)
+        issue = coverage(start, now, points)
         if issue:
             notify(
                 "coverage-" + day, f"Session opened {day} in Chicago. " + issue, seen

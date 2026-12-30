@@ -18,6 +18,7 @@ class AlertTests(unittest.TestCase):
         self.j = g.Journal(":memory:")
         self.addCleanup(self.j.db.close)
         self.feed = Mock()
+        self.feed.stream.read.return_value = None
         self.feed.next_exit.return_value = None
         self.feed.rate.return_value = (100.0, 100.1, self.decision)
         self.d = Mock()
@@ -45,9 +46,75 @@ class AlertTests(unittest.TestCase):
             (t - g.SEC, t),
             (t, t + 11 * g.SEC),
             (t + 4 * g.SEC, t),
+            (t + g.GRACE, t + g.GRACE),
             (t + 21 * g.SEC, t + 21 * g.SEC),
         ]:
             self.assertFalse(g.fresh(stamp, t, current))
+
+    def test_first_fresh_stream_price_after_warmup_and_next_tick_for_exit(self):
+        t = self.decision
+        next_tick = (100.80, 100.90, t + 2 * g.SEC)
+        self.feed.stream.read.side_effect = [
+            (99.50, 99.60, t - g.SEC),
+            (100.01, 100.12, t),
+            next_tick,
+        ]
+        with (
+            patch.object(g, "now", return_value=t + g.SEC),
+            patch.object(g, "snapshot", return_value=(75, self.q)),
+        ):
+            g.evaluate(self.start, self.poll, self.feed, self.d, self.j)
+        self.feed.rate.assert_not_called()
+        self.d.send.assert_called_once()
+        self.assertEqual(self.j.position.price, 100.12)
+        self.assertEqual(self.j.position.entered, t)
+        self.assertEqual(self.feed.stream.read(), next_tick)
+
+    def test_first_fresh_quote_is_final_even_if_ineligible(self):
+        t = self.decision
+        self.feed.stream.read.return_value = (100.74, 100.76, t)
+        with (
+            patch.object(g, "now", return_value=t),
+            patch.object(g, "snapshot", return_value=(75, self.q)),
+        ):
+            g.evaluate(self.start, self.poll, self.feed, self.d, self.j)
+        self.assertEqual(self.j.lookup(self.start, "entry"), "outside levels")
+        self.feed.rate.assert_not_called()
+        self.d.send.assert_not_called()
+
+    def test_stale_http_then_socket_recovers_inside_window(self):
+        t = self.decision
+        good = (100, 100.1, t)
+        self.feed.stream.read.side_effect = [None, None, good]
+        self.feed.rate.side_effect = [g.Problem("HTTP 503"), (100, 100.1, t - g.MINUTE)]
+        with patch.object(g, "now", return_value=t):
+            self.assertEqual(g.entry_quote(self.feed, t), good)
+        self.assertEqual(self.feed.rate.call_count, 2)
+
+    def test_continuous_stale_stream_cannot_block_fresh_http(self):
+        t = self.decision
+        with patch.object(g, "now", return_value=t) as clock:
+
+            def old_price(seconds):
+                clock.return_value += g.SEC
+                return (99.90, 99.95, t - g.MINUTE)
+
+            self.feed.stream.read.side_effect = old_price
+            self.assertEqual(g.entry_quote(self.feed, t), self.feed.rate.return_value)
+        self.assertEqual(self.feed.stream.read.call_count, 2)
+        self.feed.rate.assert_called_once()
+
+    def test_fallback_response_at_deadline_cannot_be_sent(self):
+        t = self.decision
+        with patch.object(g, "now", return_value=t) as clock:
+
+            def slow():
+                clock.return_value = t + g.GRACE
+                return (100, 100.1, clock.return_value)
+
+            self.feed.rate.side_effect = slow
+            self.assertIsNone(g.entry_quote(self.feed, t))
+        self.feed.rate.assert_called_once()
 
     def test_weekend_and_dst(self):
         for start in [self.start, pd.Timestamp("2026-06-04 22:00Z")]:

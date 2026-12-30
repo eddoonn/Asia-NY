@@ -28,6 +28,7 @@ class ExitTests(unittest.TestCase):
         )
         self.feed = g.Feed({"ETORO_PUBLIC_KEY": "x", "ETORO_USER_KEY": "y"})
         self.feed.stream = Mock()
+        self.feed.stream.read.return_value = None
         self.feed.stream.gap = False
         self.send = Mock()
         self.send.send.return_value = "msgid"
@@ -95,6 +96,7 @@ class ExitTests(unittest.TestCase):
         post("instrument:1", "Snapshot", dict(Bid="99", Ask="100", Date=str(self.t)))
         self.assertFalse(ws.updates)
         post("instrument:18", "Snapshot", dict(Bid="99", Ask="100", Date=str(self.t)))
+        post("instrument:18", "Trading.Instrument.Rate", dict(Date=str(self.t + g.SEC)))
         post(
             "instrument:18",
             "Trading.Instrument.Rate",

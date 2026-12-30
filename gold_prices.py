@@ -45,7 +45,7 @@ class Prices:
                 raise ValueError("Unexpected rate instrument")
             if item["type"] == "Snapshot":
                 self.book.clear()
-            if "Date" not in fields:
+            if "Date" not in fields or not ("Bid" in fields or "Ask" in fields):
                 continue
             stamp = pd.to_datetime(fields["Date"], utc=True)
             if pd.isna(stamp) or ("time" in self.book and stamp < self.book["time"]):

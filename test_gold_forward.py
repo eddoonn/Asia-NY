@@ -21,6 +21,7 @@ class ForwardTests(unittest.TestCase):
         self.client = Mock()
         self.client.send.return_value = "id"
         self.feed = Mock()
+        self.feed.stream.read.return_value = None
         self.feed.rate.side_effect = lambda: (100.0, 100.25, self.t)
         self.feed.next_exit.side_effect = self.tick
         self.slot = Mock()
@@ -111,6 +112,32 @@ class ForwardTests(unittest.TestCase):
         f.forward("first", self.feed, self.client)
         self.assertEqual(self.client.send.call_count, 3)
         self.assertFalse(self.output.exists())
+
+    def test_both_feeds_stale_end_session_without_entry_or_retry(self):
+        self.t = self.start + 375 * g.MINUTE
+        self.snap.return_value = (375, self.q)
+        self.feed.stream.ws = None
+        self.feed.rate.side_effect = lambda: (100.0, 100.25, self.t - g.MINUTE)
+        with self.assertRaisesRegex(g.Problem, "No fresh quote"):
+            f.forward("first", self.feed, self.client)
+        self.assertEqual(self.t, self.start + 376 * g.MINUTE + g.GRACE)
+        self.pulse.assert_called_once_with(self.start, f.QUOTE_MISSED)
+        self.client.send.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_live_check_reads_price_without_sending_an_entry(self):
+        self.t = self.start + 10 * g.MINUTE
+        self.feed.history.return_value = []
+        self.feed.stream.read.return_value = (100.0, 100.25, self.t)
+        with (
+            patch.dict(os.environ, {"GOLD_POSITION_KEY": "test"}),
+            patch.object(f, "State"),
+            patch.object(f, "hourly_inputs"),
+        ):
+            f.verify(self.feed, self.client, False)
+        self.assertEqual(self.feed.stream.read.call_count, 2)
+        self.feed.stream.close.assert_called_once()
+        self.client.send.assert_not_called()
 
     def test_ambiguous_timeout_stops(self):
         self.snap.return_value = (75, self.q)

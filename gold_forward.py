@@ -6,9 +6,9 @@ import sys
 
 import gold_demo as demo
 from gold_exits import State
-from gold_health import heartbeat
+from gold_health import QUOTE_MISSED, heartbeat
 from gold_rules import HOUR, MINUTE, hourly_inputs
-from market_calendar import CT, session_open_on, session_windows
+from market_calendar import CT, is_open, session_open_on, session_windows
 
 # Split in the 21:15–21:30 Chicago gap, after the 21:16 quote deadline.
 HANDOFF = 258 * MINUTE
@@ -71,13 +71,19 @@ def verify(feed, discord, send_test):
     if os.getenv("GOLD_POSITION_KEY"):
         State(os.environ["GOLD_POSITION_KEY"]).initialize()
         report("Position checkpoint is readable.")
-        tick = feed.stream.read(seconds=6)
-        feed.stream.close()
-        if tick is None:
-            raise demo.Problem("Could not verify GOLD stream")
-        report(
-            "GOLD WebSocket authentication, subscription and bid/ask snapshot verified."
-        )
+        try:
+            if feed.stream.read(seconds=6) is None:
+                raise demo.Problem("Could not verify GOLD stream")
+            report("GOLD stream authenticated and bid/ask snapshot received.")
+            decision = demo.now()
+            if is_open(decision):
+                tick = demo.entry_quote(feed, decision)
+                if tick is None:
+                    raise demo.Problem("No fresh quote during the entry pricing check")
+                age = (demo.now() - tick[2]).total_seconds()
+                report(f"Verified demo entry pricing. Quote age {age:.2f} seconds.")
+        finally:
+            feed.stream.close()
     if send_test:
         if os.getenv("GITHUB_RUN_ATTEMPT") != "1":
             raise demo.Problem("A rerun cannot send another test")
@@ -132,6 +138,7 @@ def run_part(start, end, feed, discord, sent=False, store=None):
             raise demo.Problem("Unconfirmed entry")
         if result and not result.startswith("sent "):
             if result == "no fresh quote":
+                heartbeat(start, QUOTE_MISSED)
                 raise demo.Problem(
                     "No fresh quote inside the pricing window. Signal skipped."
                 )

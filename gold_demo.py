@@ -272,8 +272,48 @@ def fresh(stamp, decision, current):
     return (
         decision <= stamp <= current + 2 * SEC
         and current - stamp <= 10 * SEC
-        and decision <= current <= decision + GRACE
+        and decision <= current < decision + GRACE
     )
+
+
+def entry_quote(feed, decision):
+    """Consume warm-up ticks in order. Use HTTP if the stream is quiet or stale."""
+    deadline = decision + GRACE
+    observed = {}
+    while (current := now()) < deadline:
+        # Bound the drain so even a continuous stream of stale ticks gets a fallback.
+        through = min(current + 2 * SEC, deadline)
+        while (left := (through - now()).total_seconds()) > 0:
+            tick = feed.stream.read(seconds=left)
+            if tick is None:
+                break
+            observed["WebSocket"] = tick[2]
+            if fresh(tick[2], decision, now()):
+                print("Fresh GOLD entry quote from WebSocket.", flush=True)
+                return tick
+        if now() >= deadline:
+            break
+        try:
+            tick = feed.rate()
+        except (Problem, requests.RequestException) as exc:
+            logging.warning("GOLD quote fallback unavailable (%s)", safe_error(exc))
+        else:
+            observed["HTTP"] = tick[2]
+            if fresh(tick[2], decision, now()):
+                print("Fresh GOLD entry quote from HTTP.", flush=True)
+                return tick
+        # Throttle repeated attempts when the socket is disconnected.
+        if (current := now()) < deadline and feed.stream.ws is None:
+            until(min(deadline, current + SEC))
+    for source in ("WebSocket", "HTTP"):
+        stamp = observed.get(source)
+        detail = (
+            "no quote"
+            if stamp is None
+            else f"last quote age {(now() - stamp).total_seconds():.2f}s"
+        )
+        logging.warning("GOLD %s at pricing timeout: %s", source, detail)
+    return None
 
 
 def message(trade, offset, stamp, flat, deadline):
@@ -386,25 +426,26 @@ def evaluate(start, poll, feed, discord, journal):
         return
     # Confirm the channel in advance rather than adding a round trip at signal time.
     discord.verify()
-    # Buffer deltas from before the pricing minute, without changing the ENTRY quote.
+    # Connect early. Only ticks stamped at or after the pricing minute qualify.
     until(decision - 12 * SEC)
     feed.stream.open()
-    # If the feed comes back too late, never deliver an old signal.
     until(decision)
-    while now() <= deadline:
-        bid, ask, stamp = feed.rate()
-        if fresh(stamp, decision, now()):
-            trade = qualify(q, offset, bid, ask)
-            if isinstance(trade, str):
-                journal.record(start, "entry", trade)
-            else:
-                text = message(trade, offset, stamp, flat, decision + MINUTE)
-                if journal.deliver(start, "entry", text, discord, deadline):
-                    journal.position = Position.at_entry(start, stamp, trade)
-                    journal.save()
-            return
-        time.sleep(1.1)
-    journal.record(start, "entry", "no fresh quote")
+    tick = entry_quote(feed, decision)
+    if tick is None:
+        journal.record(start, "entry", "no fresh quote")
+        return
+    bid, ask, stamp = tick
+    trade = qualify(q, offset, bid, ask)
+    if isinstance(trade, str):
+        journal.record(start, "entry", trade)
+        return
+    text = message(trade, offset, stamp, flat, decision + MINUTE)
+    if journal.deliver(start, "entry", text, discord, deadline):
+        journal.position = Position.at_entry(start, stamp, trade)
+        journal.save()
+    else:
+        # INSERT OR IGNORE preserves any existing delivery reservation.
+        journal.record(start, "entry", "no fresh quote")
 
 
 def track(current, feed, discord, journal):
