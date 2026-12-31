@@ -52,9 +52,12 @@ class EtoroClient:
         return r.json()
 
     def lookup(self, order_id, reference_id=None):
-        h = {**self.headers, "x-request-id": reference_id or self._rid()}
+        if not order_id and not reference_id:
+            raise ValueError('No lookup identifier')
+        query = {'orderId': order_id} if order_id else {'referenceId': reference_id}
+        h = {**self.headers, "x-request-id": self._rid()}
         path = f"{BASE}/api/v2/trading/info/{self._seg()}/orders:lookup"
-        r = requests.get(path, headers=h, params={"orderId": order_id}, timeout=20)
+        r = requests.get(path, headers=h, params=query, timeout=20)
         if r.status_code >= 400:
             raise RuntimeError(f"eToro lookup {order_id} -> {r.status_code}: {r.text}")
         return r.json()
@@ -76,15 +79,15 @@ class EtoroClient:
             raise RuntimeError(f"eToro close {position_id} -> {r.status_code}: {r.text}")
         return r.json()
 
-    def place_market(self, instrument_id, transaction, units, sl, tp, leverage=10):
+    def place_market(self, instrument_id, transaction, units, sl, tp, leverage=10, *, request_id):
         payload = {"action": "open", "transaction": transaction,
                    "instrumentId": instrument_id,
                    "orderType": "mkt", "leverage": leverage,
                    "units": round(float(units), 4), "orderCurrency": "usd",
-                   "stopLossRate": round(float(sl), 3),
-                   "takeProfitRate": round(float(tp), 3)}
+                   "stopLossRate": float(sl),
+                   "takeProfitRate": float(tp)}
         path = f"{BASE}/api/v2/trading/execution/{self._seg()}/orders"
-        h = {**self.headers, "x-request-id": self._rid()}
+        h = {**self.headers, "x-request-id": request_id}
         r = requests.post(path, headers=h, json=payload, timeout=20)
         if r.status_code >= 400:
             raise RuntimeError(f"eToro market order -> {r.status_code}: {r.text}")

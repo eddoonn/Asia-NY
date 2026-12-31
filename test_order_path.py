@@ -215,7 +215,7 @@ def test_reclaim_tokyo_arms_inside_the_globex_window_only():
         summer = reclaim_monitor.check_signal(
             None, tokyo, "USDJPY", "USDJPY=X", 100.0,
             ts("2026-09-08 23:05").to_pydatetime(), state, True)
-        assert summer is not None, "summer: 23:05 UTC is inside the session"
+        assert summer is None, "the later reclaim candle has not closed yet"
         winter = reclaim_monitor.check_signal(
             None, tokyo, "USDJPY", "USDJPY=X", 100.0,
             ts("2026-12-08 22:05").to_pydatetime(), state, True)

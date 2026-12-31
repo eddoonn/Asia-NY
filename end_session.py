@@ -100,7 +100,10 @@ def run_etoro(dry, profile=None):
     orders, risk_amount = [], 100.0
     loaded = False
     raw_states = {}
-    for sp in (state_path, reclaim_path):
+    if os.path.exists(reclaim_path):
+        from fx_worker import local_cleanup
+        local_cleanup(profile, dry)
+    for sp in (state_path,):
         if os.path.exists(sp):
             s = json.load(open(sp))
             raw_states[sp] = s
@@ -228,7 +231,7 @@ def run_etoro(dry, profile=None):
                     os.remove(sp)
         print(f"Left {len(kept)} {profile}-unrelated order(s) in state for next session")
     else:
-        for sp in (state_path, reclaim_path):
+        for sp in (state_path,):
             if os.path.exists(sp):
                 os.remove(sp)
 
