@@ -109,7 +109,7 @@ def order_messages():
             "session 09-10 22:00-10:00 UTC", len(lines))),
         ("orders: IG armed", place_orders.ig_orders_embed(
             ig_results, 1.53, "GBP", 38.77, 29.08, "CS.D.USGLD.CFD.IP", 1.0, 100.0)),
-        ("sweep reclaim", reclaim_monitor.sweep_embed(sweep, 100)),
+        ("sweep reclaim", reclaim_monitor.sweep_embed([dict(o, side="buy", confirmed=True, position_id=i, fill=o["entry"]) for i, o in enumerate(sweep, 1)], 100)),
         ("session result", end_session.result_embed(
             trades, no_fills, errors, -21.30, -1.02, False,
             _session_footer(trades + no_fills))),
